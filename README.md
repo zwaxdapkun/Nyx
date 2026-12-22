@@ -13,7 +13,7 @@
 
 **轻量克制、按需组装、高隐蔽性的现代 Linux VPS 代理部署与运维套件**
 
-[![Version](https://img.shields.io/badge/Version-v1.0.1-7c3aed?style=flat-square)](https://github.com/YOUR_GITHUB_USER/Nyx/releases)
+[![Version](https://img.shields.io/badge/Version-v1.0.1-7c3aed?style=flat-square)](https://github.com/zwaxdapkun/Nyx/releases)
 [![Core](https://img.shields.io/badge/Core-Sing--box%201.12%2B%20%7C%20Argo-0ea5e9?style=flat-square)](https://github.com/SagerNet/sing-box)
 [![Platform](https://img.shields.io/badge/OS-Debian%20%7C%20Ubuntu%20%7C%20CentOS%20%7C%20Alpine-10b981?style=flat-square)](#)
 [![Arch](https://img.shields.io/badge/Arch-amd64%20%7C%20arm64%20%7C%20armv7%20%7C%20386-f59e0b?style=flat-square)](#)
@@ -43,7 +43,7 @@
 使用 `root` 权限登录 VPS，执行：
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/YOUR_GITHUB_USER/Nyx/main/nyx.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/zwaxdapkun/Nyx/main/nyx.sh)
 ```
 
 > 常规 VPS 与一般跨境线路建议直接按回车选择默认的 **方案 A（VLESS-Reality-Vision + Hysteria2 + Argo 双路径）**。
@@ -51,7 +51,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/YOUR_GITHUB_USER/Nyx/main/ny
 ### 2. 无交互极客一行流（支持自动优选 SNI）
 
 ```bash
-AUTO_MODE=1 PROTOCOLS="A" SNI="auto" bash <(curl -fsSL https://raw.githubusercontent.com/YOUR_GITHUB_USER/Nyx/main/nyx.sh)
+AUTO_MODE=1 PROTOCOLS="A" SNI="auto" bash <(curl -fsSL https://raw.githubusercontent.com/zwaxdapkun/Nyx/main/nyx.sh)
 ```
 
 ---
