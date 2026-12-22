@@ -7,7 +7,7 @@
 # |_| \_|\__, /_/\_\
 #        |___/
 # ==============================================================================
-# 适用环境：2C2G+ 独立IP VPS / NAT VPS | 常规跨境线路深度优化
+# 适用环境：独立IP VPS / NAT VPS | 常规跨境线路深度优化
 # 核心特性：
 #   1. 协议自由多选（4套快捷方案 + 10协议按需组合），绝不冗余安装
 #   2. 内置自主设计的 Reality 伪装域名 (SNI) 智能优选引擎：
@@ -31,7 +31,7 @@ NYX_VERSION="1.0.1"
 NYX_BUILD_DATE="2026-12-22"
 NYX_CHANNEL="stable"
 # 【上传到你的 GitHub 仓库后，请将下方链接修改为你的仓库 Raw 地址】
-REPO_RAW_URL="https://raw.githubusercontent.com/YOUR_GITHUB_USER/Nyx/main/nyx.sh"
+REPO_RAW_URL="https://raw.githubusercontent.com/zwaxdapkun/Nyx/main/nyx.sh"
 
 # 全局路径规范（100% 统一为 Nyx 命名空间）
 WORK_DIR="/opt/nyx"
@@ -875,11 +875,11 @@ cmd_sni_tool() {
 }
 
 # ------------------------------------------------------------------------------
-# 2C2G + 常规线路内核网络调优 (BBR + FQ + 自适应缓冲 + MTU黑洞探测)
+# 常规线路内核网络调优 (BBR + FQ + 自适应缓冲 + MTU黑洞探测)
 # ------------------------------------------------------------------------------
 optimize_network() {
     local enable_tfo="$1"
-    show_progress 12 "正在应用 2C2G 常规线路内核调优 (BBR+FQ+自适应缓冲+MTU探测)..."
+    show_progress 12 "正在应用常规线路内核调优 (BBR+FQ+自适应缓冲+MTU探测)..."
 
     modprobe tcp_bbr >/dev/null 2>&1 || true
     ulimit -n 1048576 >/dev/null 2>&1 || true
@@ -1623,7 +1623,7 @@ interactive_wizard() {
 
     # 1. 服务器网络类型
     echo -e "\n${BOLD}[步骤 1/5] 服务器网络类型：${NC}"
-    echo -e "  ${YELLOW}1.${NC} 独立公网 IP VPS ${GREEN}(默认，常规 2C2G 机器选此项)${NC}"
+    echo -e "  ${YELLOW}1.${NC} 独立公网 IP VPS ${GREEN}(默认，常规机器选此项)${NC}"
     echo -e "  ${YELLOW}2.${NC} NAT VPS (仅保留 Argo + IPv6 节点，不空跑多余直连进程)"
     local mode_in=""
     prompt_read "请选择 [1-2] (默认 1): " mode_in
