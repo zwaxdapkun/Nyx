@@ -2,12 +2,12 @@
 # ==============================================================================
 #  _   _
 # | \ | |_   ___  __
-# |  \| | | | \ \/ /   Nyx - 一个模块化按需代理部署与隐蔽运维套件
+# |  \| | | | \ \/ /   Nyx - 模块化按需代理部署与隐蔽运维套件
 # | |\  | |_| |>  <    轻量克制 · 协议自选 · SNI智能优选 · 安全无痕
 # |_| \_|\__, /_/\_\
 #        |___/
 # ==============================================================================
-# 适用环境：独立IP VPS / NAT VPS | 常规跨境线路深度优化
+# 适用环境：2C2G+ 独立IP VPS / NAT VPS | 常规跨境线路深度优化
 # 核心特性：
 #   1. 协议自由多选（4套快捷方案 + 10协议按需组合），绝不冗余安装
 #   2. 内置自主设计的 Reality 伪装域名 (SNI) 智能优选引擎：
@@ -27,11 +27,11 @@ export PATH=$PATH:/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin
 # ------------------------------------------------------------------------------
 # 版本与仓库元数据（每次迭代升级仅需递增 NYX_VERSION 与 NYX_BUILD_DATE）
 # ------------------------------------------------------------------------------
-NYX_VERSION="1.0.0"
-NYX_BUILD_DATE="2026-12-21"
+NYX_VERSION="1.0.1"
+NYX_BUILD_DATE="2026-12-22"
 NYX_CHANNEL="stable"
 # 【上传到你的 GitHub 仓库后，请将下方链接修改为你的仓库 Raw 地址】
-REPO_RAW_URL="https://raw.githubusercontent.com/zwaxdapkun/Nyx/main/nyx.sh"
+REPO_RAW_URL="https://raw.githubusercontent.com/YOUR_GITHUB_USER/Nyx/main/nyx.sh"
 
 # 全局路径规范（100% 统一为 Nyx 命名空间）
 WORK_DIR="/opt/nyx"
@@ -1504,17 +1504,30 @@ cmd_switch_outbound() {
         3) strat="ipv4_only" ;;
         *) strat="prefer_ipv4" ;;
     esac
+    cp -f "${WORK_DIR}/singbox.json" "${WORK_DIR}/singbox.json.bak"
     python3 - "${WORK_DIR}/singbox.json" "$strat" <<'PYEOF'
 import json, sys
 p, s = sys.argv[1], sys.argv[2]
 with open(p, "r", encoding="utf-8") as f:
     d = json.load(f)
+dns = d.setdefault("dns", {})
+servers = dns.setdefault("servers", [])
+if not any(isinstance(sv, dict) and sv.get("tag") == "local" for sv in servers):
+    servers.append({"type": "local", "tag": "local"})
+d.setdefault("route", {})["default_domain_resolver"] = "local"
 for ob in d.get("outbounds", []):
     if ob.get("tag") == "direct":
-        ob["domain_strategy"] = s
+        ob.pop("domain_strategy", None)
+        ob["domain_resolver"] = {"server": "local", "strategy": s}
 with open(p, "w", encoding="utf-8") as f:
     json.dump(d, f, indent=2, ensure_ascii=False)
 PYEOF
+    if ! "${WORK_DIR}/sing-box" check -c "${WORK_DIR}/singbox.json" >/dev/null 2>&1; then
+        echo -e "${RED}配置校验失败，已自动回滚原配置！${NC}"
+        mv -f "${WORK_DIR}/singbox.json.bak" "${WORK_DIR}/singbox.json"
+        return 1
+    fi
+    rm -f "${WORK_DIR}/singbox.json.bak"
     cmd_restart
     echo -e "${GREEN}出站优先级已切换为: ${strat}${NC}"
 }
@@ -2131,8 +2144,28 @@ if flag("P_SS"):
 
 cfg = {
     "log": {"level": "error", "timestamp": True},
+    "dns": {
+        "servers": [
+            {
+                "type": "local",
+                "tag": "local"
+            }
+        ]
+    },
     "inbounds": inbounds,
-    "outbounds": [{"type": "direct", "tag": "direct", "domain_strategy": ob_strat}]
+    "outbounds": [
+        {
+            "type": "direct",
+            "tag": "direct",
+            "domain_resolver": {
+                "server": "local",
+                "strategy": ob_strat
+            }
+        }
+    ],
+    "route": {
+        "default_domain_resolver": "local"
+    }
 }
 
 with open(f"{work_dir}/singbox.json", "w", encoding="utf-8") as f:
