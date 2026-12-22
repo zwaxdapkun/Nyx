@@ -13,8 +13,8 @@
 
 **轻量克制、按需组装、高隐蔽性的现代 Linux VPS 代理部署与运维套件**
 
-[![Version](https://img.shields.io/badge/Version-v1.0.0-7c3aed?style=flat-square)](https://github.com/zwaxdapkun/Nyx/releases)
-[![Core](https://img.shields.io/badge/Core-Sing--box%20%7C%20Argo-0ea5e9?style=flat-square)](https://github.com/SagerNet/sing-box)
+[![Version](https://img.shields.io/badge/Version-v1.0.1-7c3aed?style=flat-square)](https://github.com/YOUR_GITHUB_USER/Nyx/releases)
+[![Core](https://img.shields.io/badge/Core-Sing--box%201.12%2B%20%7C%20Argo-0ea5e9?style=flat-square)](https://github.com/SagerNet/sing-box)
 [![Platform](https://img.shields.io/badge/OS-Debian%20%7C%20Ubuntu%20%7C%20CentOS%20%7C%20Alpine-10b981?style=flat-square)](#)
 [![Arch](https://img.shields.io/badge/Arch-amd64%20%7C%20arm64%20%7C%20armv7%20%7C%20386-f59e0b?style=flat-square)](#)
 
@@ -26,13 +26,13 @@
 
 市面上的“全家桶”脚本往往把十几种协议一股脑塞进服务器，不仅占用内存、拉满暴露面，还常伴随明文长期暴露订阅、重启掉线和卸载残留防火墙规则等问题。
 
-**Nyx** 专为 **常规跨境线路 VPS** 与 **NAT 小鸡** 深度设计，坚持**按需安装、安全隔离、开机自启、无痕回滚**四大工程原则：
+**Nyx** 专为 **常规跨境线路的普通 Linux VPS** 与 **NAT 小鸡** 深度设计，坚持**按需安装、安全隔离、开机自启、无痕回滚**四大工程原则：
 
 * 🧩 **真正模块化按需部署**：提供 4 套场景化预设方案 + 10 种主流/前沿协议自由勾选。**未勾选的协议不下载二进制、不放行端口、不拉起进程**。
 * 🕵️ **内置自主 SNI 智能优选与热更换引擎**：无需依赖外部脚本，一键实现**全球 30 大厂并发测速**、**本机 `/24` 同网段隐蔽邻居扫描**与**自定义域名 4 重体检**（TLS 1.3 / ALPN `h2` / `X25519` / 证书合规），并支持不改端口与密钥的**无损热更换 Reality SNI**。
 * 🔐 **生产级安全设计**：每条协议独立随机凭证与离散随机端口；支持自签证书与 `acme.sh` Let's Encrypt 正式证书双模式；订阅服务禁止目录遍历，默认 **15 分钟自动关闭并撤回防火墙规则**。
-* 🚀 **常规跨境线路深度调优**：自动启用 BBR + FQ、按物理内存自适应读写缓冲、开启 `tcp_mtu_probing` 抗 MTU 黑洞；支持 **Hysteria2 UDP 端口跳跃**抗晚高峰限速；生成的 Mihomo/Clash 配置内置 **DoH + ECH + 自动测速 + 国内直连分流**。
-* ⚙️ **长效运维与版本机制**：全组件托管至 `systemd` 实现重启自恢复；支持重装保留原端口与密钥；内置 `nyx` 中文运维面板与带语法预检的 `nyx self-update` 在线自更新机制。
+* 🚀 **常规跨境线路深度调优**：自动启用 BBR + FQ、按物理内存自适应读写缓冲（常规 VPS 自动启用 32MB 大窗口）、开启 `tcp_mtu_probing` 抗 MTU 黑洞；支持 **Hysteria2 UDP 端口跳跃**抗晚高峰限速；生成的 Mihomo/Clash 配置内置 **DoH + ECH + 自动测速 + 国内直连分流**。
+* ⚙️ **长效运维与版本机制**：原生适配 Sing-box 1.12+ 新版配置规范；全组件托管至 `systemd` 实现重启自恢复；支持重装保留原端口与密钥；内置 `nyx` 中文运维面板与带语法预检的 `nyx self-update` 在线自更新机制。
 
 ---
 
@@ -43,15 +43,15 @@
 使用 `root` 权限登录 VPS，执行：
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/zwaxdapkun/Nyx/main/nyx.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/YOUR_GITHUB_USER/Nyx/main/nyx.sh)
 ```
 
->  **常规VPS + 一般跨境线路** 建议直接按回车选择默认的 **方案 A（VLESS-Reality-Vision + Hysteria2 + Argo 双路径）**。
+> 常规 VPS 与一般跨境线路建议直接按回车选择默认的 **方案 A（VLESS-Reality-Vision + Hysteria2 + Argo 双路径）**。
 
 ### 2. 无交互极客一行流（支持自动优选 SNI）
 
 ```bash
-AUTO_MODE=1 PROTOCOLS="A" SNI="auto" bash <(curl -fsSL https://raw.githubusercontent.com/zwaxdapkun/Nyx/main/nyx.sh)
+AUTO_MODE=1 PROTOCOLS="A" SNI="auto" bash <(curl -fsSL https://raw.githubusercontent.com/YOUR_GITHUB_USER/Nyx/main/nyx.sh)
 ```
 
 ---
@@ -62,7 +62,7 @@ AUTO_MODE=1 PROTOCOLS="A" SNI="auto" bash <(curl -fsSL https://raw.githubusercon
 | :---: | :--- | :--- | :--- | :--- |
 | **1** | **VLESS-Reality-Vision** | Sing-box | TCP + Vision + Reality | 日常主力直连、免证书、高抗封锁 |
 | **2** | **Hysteria2** | Sing-box | QUIC/UDP + 可选端口跳跃 | 一般线路晚高峰丢包、4K 提速利器 |
-| **3** | **Argo 双路径隧道** | Sing-box + Cloudflared | VLESS-WS + Trojan-WS + ECH + 5 优选域名 | 支持固定 Token 或临时隧道，给极端拥堵兜底 |
+| **3** | **Argo 双路径隧道** | Sing-box + Cloudflared | VLESS-WS + Trojan-WS + ECH + 5 优选域名 | 支持固定 Token 或临时隧道，极端拥堵兜底 |
 | **4** | **TUIC v5** | Sing-box | QUIC + BBR + 0-RTT + Native UDP | 低延迟游戏、实时语音视频 |
 | **5** | **AnyTLS** | Sing-box | TLS + 动态 Padding 策略 | 新一代抗特征检测 TCP 协议 |
 | **6** | **VLESS-Reality-gRPC** | Sing-box | gRPC (`gun`) + Reality | 适配特定多路复用网络环境 |
@@ -136,6 +136,10 @@ nyx uninstall      # 彻底卸载并自动回滚所有防火墙与端口跳跃�
 ---
 
 ## 📋 版本迭代记录 (Changelog)
+
+### `v1.0.1` (2026-12-22)
+* 🐛 **适配 Sing-box 1.12.0+ 新版规范**：将已废弃的出站 `domain_strategy` 迁移至官方标准 `dns` (`local`) + `domain_resolver` + `route.default_domain_resolver`，彻底解决新版本核心配置校验报错问题。
+* 🛡️ **增强出站切换安全性**：`nyx outbound` 同步升级为 `domain_resolver` 写法，并在写入后新增 `sing-box check` 语法预检与失败自动回滚保护。
 
 ### `v1.0.0` (2026-12-21)
 * 🎉 **Nyx 首个正式发布版**：完成模块化架构重构与 `nyx` 全链路命名空间统一。
