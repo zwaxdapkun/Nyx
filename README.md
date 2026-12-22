@@ -13,7 +13,7 @@
 
 **轻量克制、按需组装、高隐蔽性的现代 Linux VPS 代理部署与运维套件**
 
-[![Version](https://img.shields.io/badge/Version-v1.0.0-7c3aed?style=flat-square)](https://github.com/YOUR_GITHUB_USER/Nyx/releases)
+[![Version](https://img.shields.io/badge/Version-v1.0.0-7c3aed?style=flat-square)](https://github.com/zwaxdapkun/Nyx/releases)
 [![Core](https://img.shields.io/badge/Core-Sing--box%20%7C%20Argo-0ea5e9?style=flat-square)](https://github.com/SagerNet/sing-box)
 [![Platform](https://img.shields.io/badge/OS-Debian%20%7C%20Ubuntu%20%7C%20CentOS%20%7C%20Alpine-10b981?style=flat-square)](#)
 [![Arch](https://img.shields.io/badge/Arch-amd64%20%7C%20arm64%20%7C%20armv7%20%7C%20386-f59e0b?style=flat-square)](#)
@@ -43,7 +43,7 @@
 使用 `root` 权限登录 VPS，执行：
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/YOUR_GITHUB_USER/Nyx/main/nyx.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/zwaxdapkun/Nyx/main/nyx.sh)
 ```
 
 > 常规 **2C2G + 一般跨境线路** 建议直接按回车选择默认的 **方案 A（VLESS-Reality-Vision + Hysteria2 + Argo 双路径）**。
@@ -51,7 +51,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/YOUR_GITHUB_USER/Nyx/main/ny
 ### 2. 无交互极客一行流（支持自动优选 SNI）
 
 ```bash
-AUTO_MODE=1 PROTOCOLS="A" SNI="auto" bash <(curl -fsSL https://raw.githubusercontent.com/YOUR_GITHUB_USER/Nyx/main/nyx.sh)
+AUTO_MODE=1 PROTOCOLS="A" SNI="auto" bash <(curl -fsSL https://raw.githubusercontent.com/zwaxdapkun/Nyx/main/nyx.sh)
 ```
 
 ---
@@ -62,7 +62,7 @@ AUTO_MODE=1 PROTOCOLS="A" SNI="auto" bash <(curl -fsSL https://raw.githubusercon
 | :---: | :--- | :--- | :--- | :--- |
 | **1** | **VLESS-Reality-Vision** | Sing-box | TCP + Vision + Reality | 日常主力直连、免证书、高抗封锁 |
 | **2** | **Hysteria2** | Sing-box | QUIC/UDP + 可选端口跳跃 | 一般线路晚高峰丢包、4K 提速利器 |
-| **3** | **Argo 双路径隧道** | Sing-box + Cloudflared | VLESS-WS + Trojan-WS + ECH + 5 优选域名 | 支持固定 Token 或临时隧道，极端拥堵兜底 |
+| **3** | **Argo 双路径隧道** | Sing-box + Cloudflared | VLESS-WS + Trojan-WS + ECH + 5 优选域名 | 支持固定 Token 或临时隧道，给极端拥堵兜底 |
 | **4** | **TUIC v5** | Sing-box | QUIC + BBR + 0-RTT + Native UDP | 低延迟游戏、实时语音视频 |
 | **5** | **AnyTLS** | Sing-box | TLS + 动态 Padding 策略 | 新一代抗特征检测 TCP 协议 |
 | **6** | **VLESS-Reality-gRPC** | Sing-box | gRPC (`gun`) + Reality | 适配特定多路复用网络环境 |
