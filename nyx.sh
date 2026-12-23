@@ -68,7 +68,8 @@ ARGO_DOMAIN="${ARGO_DOMAIN:-}"
 ENABLE_ECH="${ENABLE_ECH:-}"               # 0 | 1 (默认 0，规避弱网与旧内核兼容问题)
 PREFER_443="${PREFER_443:-}"               # 1 | 0 (TCP 443 空闲时是否优先用于主力直连)
 ENABLE_TFO="${ENABLE_TFO:-}"               # 0 | 1
-HY2_HOP_RANGE="${HY2_HOP_RANGE:-}"         # 例如 32000-32050 或 none
+HY2_HOP_RANGE="${HY2_HOP_RANGE:-}"         # auto | 起始-结束 | none (空=沿用现状态)
+HY2_OBFS="${HY2_OBFS:-}"                   # 1 | 0 salamander 混淆 (空=沿用现状态, 新装默认 1)
 OUTBOUND_STRATEGY="${OUTBOUND_STRATEGY:-}" # prefer_ipv4 | prefer_ipv6 | ipv4_only
 SUB_TIMEOUT="${SUB_TIMEOUT:-}"             # 900 | 0
 KEEP_CREDS="${KEEP_CREDS:-}"               # 1 | 0
@@ -717,7 +718,6 @@ cmd_qr() {
         local target_uri="${lines[$((pick - 1))]}"
         echo ""
         python3 "${WORK_DIR}/qr_term.py" "$target_uri"
-        echo -e "\n${DIM}URI:${NC} ${target_uri}"
         echo -e "${GREEN}提示：使用 Shadowrocket / v2rayNG / Karing / FlClash 直接扫描上方二维码即可导入。${NC}"
     else
         echo -e "${RED}编号无效。${NC}"
@@ -1566,6 +1566,77 @@ load_or_gen_cred() {
     echo "$new_val"
 }
 
+# --- Nyx 设置持久化与 Hy2 补强助手 (v1.0.3) ---
+nyx_setting_get() {
+    local key="$1"
+    [ -f "${CONF_DIR}/settings.env" ] || return 0
+    grep "^${key}=" "${CONF_DIR}/settings.env" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d '\r\n'
+}
+
+nyx_setting_set() {
+    local key="$1" val="$2"
+    mkdir -p "$CONF_DIR"
+    touch "${CONF_DIR}/settings.env"
+    grep -v "^${key}=" "${CONF_DIR}/settings.env" > "${CONF_DIR}/settings.env.tmp" 2>/dev/null || true
+    echo "${key}=${val}" >> "${CONF_DIR}/settings.env.tmp"
+    mv -f "${CONF_DIR}/settings.env.tmp" "${CONF_DIR}/settings.env"
+    chmod 600 "${CONF_DIR}/settings.env"
+}
+
+# 解析 salamander 开关: 显式变量 > 已保存设置 > 存量升级保持关 > 新装默认开
+# 参数 $1: 部署前是否已有 creds.env (1/0)
+resolve_hy2_obfs() {
+    local had_creds="${1:-0}"
+    if [ "$HY2_OBFS" = "1" ] || [ "$HY2_OBFS" = "0" ]; then
+        echo "$HY2_OBFS"; return 0
+    fi
+    local saved
+    saved=$(nyx_setting_get "HY2_OBFS_ENABLED")
+    if [ "$saved" = "1" ] || [ "$saved" = "0" ]; then
+        echo "$saved"; return 0
+    fi
+    if [ "$had_creds" = "1" ] && [ "${KEEP_CREDS:-1}" = "1" ]; then
+        echo "0"; return 0
+    fi
+    echo "1"
+}
+
+# 校验跳跃区间: 起始>=1024, 结束<=65535, 起始<结束, 宽度<=1000
+validate_hop_range() {
+    local start_p="$1" end_p="$2"
+    [[ "$start_p" =~ ^[0-9]+$ ]] && [[ "$end_p" =~ ^[0-9]+$ ]] || return 1
+    [ "$start_p" -ge 1024 ] && [ "$end_p" -le 65535 ] && [ "$start_p" -lt "$end_p" ] || return 1
+    [ $((end_p - start_p)) -le 1000 ] || return 1
+    return 0
+}
+
+# 生成每机随机跳跃区间 (宽 80), 避开 $1 中空格分隔的已用端口与正在监听的 UDP 端口
+gen_random_hop_range() {
+    local avoid=" ${1:-} "
+    local width=80 tries=0 start_p end_p p ok
+    while [ $tries -lt 100 ]; do
+        start_p=$(python3 -c "import random; print(random.randint(20000, 54920))" 2>/dev/null \
+            || echo $(( (RANDOM % 34920) + 20000 )))
+        end_p=$((start_p + width))
+        ok=1
+        for p in $avoid; do
+            if [ "$p" -ge "$start_p" ] && [ "$p" -le "$end_p" ]; then ok=0; break; fi
+        done
+        if [ $ok -eq 1 ] && command -v ss >/dev/null 2>&1; then
+            if ss -uln 2>/dev/null | awk '{print $5}' | grep -oE ':[0-9]+$' | tr -d : \
+               | awk -v a="$start_p" -v b="$end_p" '$1>=a && $1<=b {f=1} END {exit !f}'; then
+                ok=0
+            fi
+        fi
+        if [ $ok -eq 1 ]; then
+            echo "${start_p}-${end_p}"
+            return 0
+        fi
+        tries=$((tries + 1))
+    done
+    echo "32000-32080"
+}
+
 gen_random_anytls_padding() {
     python3 - <<'PYEOF'
 import json, random
@@ -2073,7 +2144,7 @@ interactive_wizard() {
         OUTBOUND_STRATEGY="${OUTBOUND_STRATEGY:-prefer_ipv4}"
         SUB_TIMEOUT="${SUB_TIMEOUT:-900}"
         KEEP_CREDS="${KEEP_CREDS:-1}"
-        HY2_HOP_RANGE="${HY2_HOP_RANGE:-none}"
+        # HY2_HOP_RANGE / HY2_OBFS 未设置时在 deploy_all 按现状态解析
         return 0
     fi
 
@@ -2201,15 +2272,38 @@ interactive_wizard() {
         [[ "${ech_in:-N}" =~ ^[Yy]$ ]] && ENABLE_ECH="1" || ENABLE_ECH="0"
     fi
 
-    HY2_HOP_RANGE="none"
-    if [ $P_HY2 -eq 1 ] && [ "$VPS_MODE" = "1" ]; then
-        local hop_in=""
-        prompt_read "是否为 Hysteria2 开启 UDP 端口跳跃 (需外部防火墙放行对应 UDP 区间)? [y/N] (默认 N): " hop_in
-        if [[ "${hop_in:-N}" =~ ^[Yy]$ ]]; then
-            local range_in=""
-            prompt_read "请输入跳跃端口范围 (格式 起始-结束，默认 32000-32050): " range_in
-            HY2_HOP_RANGE="${range_in:-32000-32050}"
+    if [ $P_HY2 -eq 1 ]; then
+        local had_creds_w=0
+        [ -f "${CONF_DIR}/creds.env" ] && had_creds_w=1
+        local obfs_default
+        obfs_default=$(resolve_hy2_obfs "$had_creds_w")
+        local obfs_in=""
+        if [ "$obfs_default" = "1" ]; then
+            prompt_read "是否为 Hysteria2 开启 salamander 混淆 (抗 QUIC 特征检测，默认开启)? [Y/n] (默认 Y): " obfs_in
+            [[ "${obfs_in:-Y}" =~ ^[Nn]$ ]] && HY2_OBFS="0" || HY2_OBFS="1"
+        else
+            prompt_read "是否为 Hysteria2 开启 salamander 混淆 (开启后旧客户端配置需重新导入)? [y/N] (默认 N): " obfs_in
+            [[ "${obfs_in:-N}" =~ ^[Yy]$ ]] && HY2_OBFS="1" || HY2_OBFS="0"
         fi
+    fi
+
+    if [ $P_HY2 -eq 1 ] && [ "$VPS_MODE" = "1" ]; then
+        local hop_default="N" hop_saved=""
+        if [ -f "${CONF_DIR}/hy2_hop.conf" ] && [ "${KEEP_CREDS:-1}" = "1" ]; then
+            hop_default="Y"
+            hop_saved=$(cut -d: -f1,2 "${CONF_DIR}/hy2_hop.conf" 2>/dev/null | tr ':' '-')
+        fi
+        local hop_in=""
+        prompt_read "是否为 Hysteria2 开启 UDP 端口跳跃 (需云安全组/防火墙放行对应 UDP 区间)? [y/N] (默认 ${hop_default}): " hop_in
+        if [[ "${hop_in:-$hop_default}" =~ ^[Yy]$ ]]; then
+            local range_in=""
+            prompt_read "跳跃端口范围 (回车=每机随机 auto${hop_saved:+，当前 ${hop_saved}}；或输入 起始-结束): " range_in
+            HY2_HOP_RANGE="${range_in:-auto}"
+        else
+            HY2_HOP_RANGE="none"
+        fi
+    else
+        HY2_HOP_RANGE="${HY2_HOP_RANGE:-none}"
     fi
 
     local tfo_in=""
@@ -2238,6 +2332,8 @@ interactive_wizard() {
 # 核心部署流程
 # ------------------------------------------------------------------------------
 deploy_all() {
+    local had_existing_creds=0
+    [ -f "${CONF_DIR}/creds.env" ] && had_existing_creds=1
     interactive_wizard
 
     clear
@@ -2414,6 +2510,14 @@ deploy_all() {
 
     local pass_hy2 pass_tuic pass_anytls pass_ss pass_snell pass_mieru pass_sudoku
     pass_hy2=$(load_or_gen_cred "PASS_HY2" "openssl rand -hex 14")
+    local hy2_obfs_active=0 pass_hy2_obfs=""
+    if [ $P_HY2 -eq 1 ]; then
+        hy2_obfs_active=$(resolve_hy2_obfs "$had_existing_creds")
+        nyx_setting_set "HY2_OBFS_ENABLED" "$hy2_obfs_active"
+        if [ "$hy2_obfs_active" = "1" ]; then
+            pass_hy2_obfs=$(load_or_gen_cred "PASS_HY2_OBFS" "openssl rand -hex 14")
+        fi
+    fi
     pass_tuic=$(load_or_gen_cred "PASS_TUIC" "openssl rand -hex 14")
     pass_anytls=$(load_or_gen_cred "PASS_ANYTLS" "openssl rand -hex 14")
     pass_ss=$(load_or_gen_cred "PASS_SS" "openssl rand -hex 14")
@@ -2475,12 +2579,27 @@ deploy_all() {
     if [ $P_SUDOKU -eq 1 ]; then p_sudoku=$(alloc_port "SUDOKU" 15000 58000); open_firewall_port "$p_sudoku" "tcp"; fi
 
     local hy2_hop_active=0 hy2_hop_start="" hy2_hop_end=""
-    if [ $P_HY2 -eq 1 ] && [ "$VPS_MODE" = "1" ] && [[ "$HY2_HOP_RANGE" =~ ^([0-9]+)-([0-9]+)$ ]]; then
-        hy2_hop_start="${BASH_REMATCH[1]}"
-        hy2_hop_end="${BASH_REMATCH[2]}"
-        if [ "$hy2_hop_start" -ge 1024 ] && [ "$hy2_hop_end" -le 65535 ] && [ "$hy2_hop_start" -lt "$hy2_hop_end" ]; then
-            setup_hy2_port_hopping "$hy2_hop_start" "$hy2_hop_end" "$p_hy2"
-            hy2_hop_active=1
+    if [ $P_HY2 -eq 1 ] && [ "$VPS_MODE" = "1" ]; then
+        if [ -z "$HY2_HOP_RANGE" ] && [ -f "${CONF_DIR}/hy2_hop.conf" ] && [ "${KEEP_CREDS:-1}" = "1" ]; then
+            HY2_HOP_RANGE=$(cut -d: -f1,2 "${CONF_DIR}/hy2_hop.conf" 2>/dev/null | tr ':' '-')
+        fi
+        if [ "$HY2_HOP_RANGE" = "auto" ]; then
+            if [ -f "${CONF_DIR}/hy2_hop.conf" ] && [ "${KEEP_CREDS:-1}" = "1" ]; then
+                HY2_HOP_RANGE=$(cut -d: -f1,2 "${CONF_DIR}/hy2_hop.conf" 2>/dev/null | tr ':' '-')
+            else
+                HY2_HOP_RANGE=$(gen_random_hop_range "$USED_PORTS_IN_RUN")
+            fi
+        fi
+        if [[ "$HY2_HOP_RANGE" =~ ^([0-9]+)-([0-9]+)$ ]]; then
+            hy2_hop_start="${BASH_REMATCH[1]}"
+            hy2_hop_end="${BASH_REMATCH[2]}"
+            if validate_hop_range "$hy2_hop_start" "$hy2_hop_end"; then
+                setup_hy2_port_hopping "$hy2_hop_start" "$hy2_hop_end" "$p_hy2"
+                hy2_hop_active=1
+            else
+                echo -e "  ${YELLOW}提示：跳跃区间 ${HY2_HOP_RANGE} 不合法 (需 1024<=起始<结束<=65535 且宽度<=1000)，已降级为单端口。${NC}"
+                hy2_hop_start="" hy2_hop_end=""
+            fi
         fi
     fi
 
@@ -2500,6 +2619,7 @@ deploy_all() {
         export uuid_argo_vl uuid_argo_vm uuid_argo_tr uuid_rel_v uuid_rel_g uuid_tuic
         export urlpath_vl urlpath_vm urlpath_tr grpc_service REALITY_SNI TLS_SNI reality_priv reality_sid
         export pass_anytls pass_hy2 pass_tuic pass_ss ss_method anytls_padding_json WORK_DIR OUTBOUND_STRATEGY
+        export hy2_obfs_active pass_hy2_obfs
 
         python3 - <<'PYEOF'
 import json, os
@@ -2624,7 +2744,7 @@ if flag("P_ANYTLS"):
     })
 
 if flag("P_HY2"):
-    inbounds.append({
+    hy2_inbound = {
         "type": "hysteria2",
         "tag": "hy2-in",
         "listen": "::",
@@ -2636,7 +2756,10 @@ if flag("P_HY2"):
             "certificate_path": f"{work_dir}/cert/tls.crt",
             "key_path": f"{work_dir}/cert/tls.key"
         }
-    })
+    }
+    if flag("hy2_obfs_active") and os.environ.get("pass_hy2_obfs"):
+        hy2_inbound["obfs"] = {"type": "salamander", "password": os.environ["pass_hy2_obfs"]}
+    inbounds.append(hy2_inbound)
 
 if flag("P_TUIC"):
     inbounds.append({
@@ -2884,6 +3007,7 @@ EOF
     export reality_pub reality_sid pass_hy2 pass_tuic pass_anytls pass_mieru pass_sudoku pass_ss pass_snell
     export mieru_user ss_method grpc_service urlpath_vl urlpath_vm urlpath_tr
     export hy2_hop_active hy2_hop_start hy2_hop_end snell_ok mieru_ok sudoku_ok
+    export hy2_obfs_active pass_hy2_obfs
 
     local legacy_generated="0"
     legacy_generated=$(python3 - <<'PYEOF'
@@ -2985,15 +3109,20 @@ if direct_host:
         if flag("hy2_hop_active"):
             mport_q = f"&mport={e['hy2_hop_start']}-{e['hy2_hop_end']}"
             mport_line = f"\n    ports: {e['hy2_hop_start']}-{e['hy2_hop_end']}"
+        obfs_q = ""
+        obfs_line = ""
+        if flag("hy2_obfs_active") and e.get("pass_hy2_obfs"):
+            obfs_q = f"&obfs=salamander&obfs-password={e['pass_hy2_obfs']}"
+            obfs_line = f"\n    obfs: salamander\n    obfs-password: \"{e['pass_hy2_obfs']}\""
         nodes.append(
             f"hysteria2://{e['pass_hy2']}@{tls_connect_host}:{e['p_hy2']}"
-            f"?sni={tls_sni}{tls_insec_q}{mport_q}#{pn}"
+            f"?sni={tls_sni}{tls_insec_q}{obfs_q}{mport_q}#{pn}"
         )
         blk = f"""  - name: "{pn}"
     type: hysteria2
     server: "{tls_connect_yaml}"
     port: {e['p_hy2']}{mport_line}
-    password: "{e['pass_hy2']}"
+    password: "{e['pass_hy2']}"{obfs_line}
     sni: {tls_sni}
     skip-cert-verify: {tls_skip_yaml}
     alpn:
@@ -3329,7 +3458,9 @@ PYEOF
     local cert_desc="自签名证书 (${TLS_SNI})"
     [ $TLS_IS_OFFICIAL -eq 1 ] && cert_desc="ACME 正式证书 (${TLS_SNI}，已配置自动续期)"
     local hop_desc="未开启"
-    [ $hy2_hop_active -eq 1 ] && hop_desc="UDP ${hy2_hop_start}-${hy2_hop_end} -> ${p_hy2}"
+    [ $hy2_hop_active -eq 1 ] && hop_desc="UDP ${hy2_hop_start}-${hy2_hop_end} -> ${p_hy2} (请确认云安全组已放行该区间)"
+    local obfs_desc="关闭"
+    [ "${hy2_obfs_active:-0}" = "1" ] && obfs_desc="salamander 已开启 (旧客户端配置需重新导入)"
     local ech_desc="关闭 (默认稳态)"
     [ "${ENABLE_ECH:-0}" = "1" ] && ech_desc="已开启 (仅现代版 clash.yaml)"
     local sub_mode_desc="限时 15 分钟自动关闭 (建议导入后立刻执行 nyx sub-off)"
@@ -3351,6 +3482,7 @@ ${clash_legacy_url}"
   - 伪装域名 : Reality=${REALITY_SNI} | 证书=${cert_desc}
   - Argo模式 : ${argo_mode_desc}
   - Hy2 跳跃 : ${hop_desc}
+  - Hy2 混淆 : ${obfs_desc}
   - 开机自启 : $(has_systemd && echo "已注册 Systemd 服务 (VPS重启自动恢复)" || echo "后台守护模式")
   - 订阅策略 : ${sub_mode_desc}
 
@@ -3515,8 +3647,12 @@ show_management_menu() {
 }
 
 # ------------------------------------------------------------------------------
-# 主入口路由
+# 主入口路由 (NYX_SOURCE_ONLY=1 时仅加载函数定义, 供 tests/ 回归测试使用)
 # ------------------------------------------------------------------------------
+if [ "${NYX_SOURCE_ONLY:-0}" = "1" ]; then
+    return 0 2>/dev/null || exit 0
+fi
+
 case "${1:-}" in
     -v|--version|version)
         cmd_version

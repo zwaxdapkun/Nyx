@@ -1,0 +1,31 @@
+name: Release checksums
+
+# 发布 Release 后自动生成 SHA256SUMS 并作为附件上传,
+# 供用户下载后校验 nyx.sh 完整性 (sha256sum -c SHA256SUMS)。
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to attach SHA256SUMS to"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  checksums:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name || inputs.tag }}
+      - name: Generate SHA256SUMS
+        run: sha256sum nyx.sh README.md > SHA256SUMS && cat SHA256SUMS
+      - name: Upload to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "${{ github.event.release.tag_name || inputs.tag }}" \
+            SHA256SUMS --clobber

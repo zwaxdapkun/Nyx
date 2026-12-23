@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Nyx 自动化回归测试入口: 本地与 CI 共用
+set -u
+cd "$(dirname "$0")/.."
+fail=0
+
+echo "== bash syntax =="
+bash -n nyx.sh && echo "  ok - bash -n" || fail=1
+
+echo "== shellcheck (advisory) =="
+if command -v shellcheck >/dev/null 2>&1; then
+    shellcheck -S error nyx.sh && echo "  ok - shellcheck error level" || fail=1
+else
+    echo "  skip - shellcheck not installed"
+fi
+
+echo "== hy2 helpers =="
+bash tests/test_hy2_helpers.sh || fail=1
+
+echo "== config generation =="
+python3 tests/test_config_gen.py || fail=1
+
+echo "== version format =="
+grep -qE '^NYX_VERSION="[0-9]+\.[0-9]+\.[0-9]+"' nyx.sh \
+    && echo "  ok - NYX_VERSION semver" || { echo "  FAIL - NYX_VERSION"; fail=1; }
+
+[ $fail -eq 0 ] && echo "ALL TESTS PASSED" || echo "TESTS FAILED"
+exit $fail
