@@ -20,6 +20,9 @@ bash tests/test_hy2_helpers.sh || fail=1
 echo "== supply chain =="
 bash tests/test_supply_chain.sh || fail=1
 
+echo "== m2 uninstall/failure-visibility =="
+bash tests/test_m2_uninstall.sh || fail=1
+
 echo "== config generation =="
 python3 tests/test_config_gen.py || fail=1
 

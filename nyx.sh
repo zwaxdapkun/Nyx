@@ -150,6 +150,7 @@ install_deps() {
     [ ${#missing[@]} -eq 0 ] && return 0
 
     show_progress 8 "正在安装缺失依赖: ${missing[*]}..."
+    manifest_set "DEPS_INSTALLED" "${missing[*]} iproute2 socat cron"
     if command -v apt-get >/dev/null 2>&1; then
         export DEBIAN_FRONTEND=noninteractive
         apt-get update -qq >/dev/null 2>&1
@@ -1351,6 +1352,48 @@ cmd_sni_tool() {
 # ------------------------------------------------------------------------------
 # 普通 Linux VPS 常规线路内核网络调优 (BBR + FQ + 自适应缓冲 + MTU黑洞探测)
 # ------------------------------------------------------------------------------
+
+# --- 安装标记与 sysctl 快照 (v1.0.3 M2: 卸载精确清理) ---
+manifest_set() {
+    mkdir -p "$CONF_DIR"
+    touch "${CONF_DIR}/install-manifest.env"
+    grep -v "^$1=" "${CONF_DIR}/install-manifest.env" > "${CONF_DIR}/install-manifest.env.tmp" 2>/dev/null || true
+    echo "$1=$2" >> "${CONF_DIR}/install-manifest.env.tmp"
+    mv -f "${CONF_DIR}/install-manifest.env.tmp" "${CONF_DIR}/install-manifest.env"
+    chmod 600 "${CONF_DIR}/install-manifest.env"
+}
+manifest_get() {
+    [ -f "${CONF_DIR}/install-manifest.env" ] || return 0
+    grep "^$1=" "${CONF_DIR}/install-manifest.env" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d '\r\n'
+}
+
+NYX_SYSCTL_KEYS="net.core.default_qdisc net.ipv4.tcp_congestion_control net.ipv4.tcp_fastopen net.core.rmem_default net.core.wmem_default net.core.rmem_max net.core.wmem_max net.ipv4.tcp_rmem net.ipv4.tcp_wmem net.ipv4.udp_rmem_min net.ipv4.udp_wmem_min net.core.netdev_max_backlog net.core.somaxconn net.ipv4.tcp_max_syn_backlog net.ipv4.tcp_mtu_probing net.ipv4.tcp_slow_start_after_idle"
+
+snapshot_sysctl() {
+    # 仅首次快照 (已有快照说明此前已调优, 保留最初原值)
+    [ -f "${CONF_DIR}/sysctl-backup.env" ] && return 0
+    mkdir -p "$CONF_DIR"
+    local k v
+    : > "${CONF_DIR}/sysctl-backup.env.tmp"
+    for k in $NYX_SYSCTL_KEYS; do
+        v=$(sysctl -n "$k" 2>/dev/null | tr '\t' ' ' | sed 's/  */ /g')
+        [ -n "$v" ] && echo "${k}=${v}" >> "${CONF_DIR}/sysctl-backup.env.tmp"
+    done
+    mv -f "${CONF_DIR}/sysctl-backup.env.tmp" "${CONF_DIR}/sysctl-backup.env"
+    chmod 600 "${CONF_DIR}/sysctl-backup.env"
+}
+
+restore_sysctl() {
+    # 返回 0=已按快照还原 1=无快照
+    [ -f "${CONF_DIR}/sysctl-backup.env" ] || return 1
+    local line k v
+    while IFS= read -r line; do
+        k="${line%%=*}"; v="${line#*=}"
+        [ -n "$k" ] && [ -n "$v" ] && sysctl -w "${k}=${v}" >/dev/null 2>&1 || true
+    done < "${CONF_DIR}/sysctl-backup.env"
+    return 0
+}
+
 optimize_network() {
     local enable_tfo="$1"
     show_progress 12 "正在应用常规 VPS 线路内核调优 (BBR+FQ+自适应缓冲+MTU探测)..."
@@ -1374,6 +1417,7 @@ optimize_network() {
     [ "$enable_tfo" = "1" ] && tfo_val=3
 
     if [ -w /etc ] && [ -w /proc/sys ]; then
+        snapshot_sysctl
         mkdir -p /etc/sysctl.d >/dev/null 2>&1
         cat > "$SYSCTL_CONF" <<EOF
 # === Nyx v${NYX_VERSION} Standard Linux VPS Average-Route & 4K Streaming Optimization ===
@@ -1442,16 +1486,20 @@ close_firewall_port() {
         firewall-cmd --zone=public --remove-port="${port}/${p}" >/dev/null 2>&1 || true
         firewall-cmd --zone=public --permanent --remove-port="${port}/${p}" >/dev/null 2>&1 || true
     fi
+    local rc=0
     if command -v iptables >/dev/null 2>&1; then
         while iptables -C INPUT -p "$p" --dport "$port" -j ACCEPT 2>/dev/null; do
-            iptables -D INPUT -p "$p" --dport "$port" -j ACCEPT >/dev/null 2>&1 || break
+            iptables -D INPUT -p "$p" --dport "$port" -j ACCEPT >/dev/null 2>&1 || { rc=1; break; }
         done
+        iptables -C INPUT -p "$p" --dport "$port" -j ACCEPT 2>/dev/null && rc=1
     fi
     if command -v ip6tables >/dev/null 2>&1; then
         while ip6tables -C INPUT -p "$p" --dport "$port" -j ACCEPT 2>/dev/null; do
-            ip6tables -D INPUT -p "$p" --dport "$port" -j ACCEPT >/dev/null 2>&1 || break
+            ip6tables -D INPUT -p "$p" --dport "$port" -j ACCEPT >/dev/null 2>&1 || { rc=1; break; }
         done
+        ip6tables -C INPUT -p "$p" --dport "$port" -j ACCEPT 2>/dev/null && rc=1
     fi
+    return $rc
 }
 
 setup_hy2_port_hopping() {
@@ -1543,11 +1591,15 @@ rollback_hy2_port_hopping() {
     fi
 }
 
+NYX_FW_ROLLBACK_FAILED=""
 rollback_all_firewall_ports() {
     rollback_hy2_port_hopping
+    NYX_FW_ROLLBACK_FAILED=""
     if [ -f "${CONF_DIR}/opened_ports.list" ]; then
         while IFS='/' read -r port proto; do
-            [[ "$port" =~ ^[0-9]+$ ]] && [[ "$proto" =~ ^(tcp|udp)$ ]] && close_firewall_port "$port" "$proto"
+            if [[ "$port" =~ ^[0-9]+$ ]] && [[ "$proto" =~ ^(tcp|udp)$ ]]; then
+                close_firewall_port "$port" "$proto" || NYX_FW_ROLLBACK_FAILED="${NYX_FW_ROLLBACK_FAILED} ${port}/${proto}"
+            fi
         done < "${CONF_DIR}/opened_ports.list"
         rm -f "${CONF_DIR}/opened_ports.list"
     fi
@@ -1763,7 +1815,9 @@ issue_tls_certificate() {
 
     if [ "$mode" = "acme" ] && [ -n "$domain" ]; then
         show_progress 54 "正在为域名 ${domain} 申请 Let's Encrypt 正式证书..."
+        manifest_set "ACME_DOMAIN" "$domain"
         if [ ! -x /root/.acme.sh/acme.sh ]; then
+            manifest_set "ACME_INSTALLED_BY_NYX" "1"
             local acme_tar="${WORK_DIR}/acme.tar.gz"
             if download_verified "https://github.com/acmesh-official/acme.sh/archive/refs/tags/${PIN_ACME_VER}.tar.gz" \
                     "$acme_tar" "$(pinned_sha256 acme tarball)"; then
@@ -1838,7 +1892,7 @@ EOF
 }
 
 stop_all_services() {
-    local units=("nyx-singbox" "nyx-argo-router" "nyx-cloudflared" "nyx-snell" "nyx-sudoku" "nyx-sub")
+    local units=("nyx-singbox" "nyx-argo-router" "nyx-cloudflared" "nyx-snell" "nyx-sudoku" "nyx-sub" "nyx-hy2-hop")
     if has_systemd; then
         for u in "${units[@]}"; do
             if systemctl list-unit-files 2>/dev/null | grep -q "^${u}\.service"; then
@@ -1969,6 +2023,13 @@ start_sub_server() {
     else
         nohup python3 "${WORK_DIR}/sub_server.py" --port "${sub_port}" --root "${WEB_ROOT}" --token "${sub_token}" --timeout "${timeout_sec}" >/dev/null 2>&1 &
         echo $! > "${WORK_DIR}/nyx-sub.pid"
+        if [ "$timeout_sec" -gt 0 ]; then
+            # 超时后自动撤回防火墙放行 (旧版仅关进程、规则残留)
+            local deadline=$(( $(date +%s) + timeout_sec ))
+            echo "$deadline" > "${WORK_DIR}/nyx-sub.deadline"
+            nohup bash -c "sleep ${timeout_sec}; [ \"\$(cat '${WORK_DIR}/nyx-sub.deadline' 2>/dev/null)\" = '${deadline}' ] && '${BIN_LINK}' sub-off" >/dev/null 2>&1 &
+            echo $! > "${WORK_DIR}/nyx-sub-revoke.pid"
+        fi
     fi
 }
 
@@ -1984,6 +2045,15 @@ stop_sub_server() {
         pid=$(tr -d ' \r\n' < "${WORK_DIR}/nyx-sub.pid")
         [[ "$pid" =~ ^[0-9]+$ ]] && kill -9 "$pid" >/dev/null 2>&1 || true
         rm -f "${WORK_DIR}/nyx-sub.pid"
+    fi
+    if [ -f "${WORK_DIR}/nyx-sub-revoke.pid" ]; then
+        local rpid
+        rpid=$(tr -d ' \r\n' < "${WORK_DIR}/nyx-sub-revoke.pid")
+        # 仅当不是超时自动撤回进程自身调用时才杀掉等待进程
+        if [[ "$rpid" =~ ^[0-9]+$ ]] && [ "$rpid" != "$PPID" ]; then
+            kill "$rpid" >/dev/null 2>&1 || true
+        fi
+        rm -f "${WORK_DIR}/nyx-sub-revoke.pid" "${WORK_DIR}/nyx-sub.deadline"
     fi
     if [ -f "${CONF_DIR}/ports.env" ]; then
         local sub_p
@@ -2029,6 +2099,10 @@ cmd_status() {
 
 cmd_sub_on() {
     local mins="${1:-15}"
+    if ! [[ "$mins" =~ ^[0-9]+$ ]] || [ "$mins" -lt 1 ] || [ "$mins" -gt 1440 ]; then
+        echo -e "${RED}参数无效: 分钟数需为 1-1440 的整数 (例: nyx sub-on 15)。${NC}"
+        return 1
+    fi
     if [ ! -f "${CONF_DIR}/ports.env" ] || [ ! -f "${CONF_DIR}/creds.env" ]; then
         echo -e "${RED}未检测到已部署的配置，请先执行安装。${NC}"
         return 1
@@ -2168,26 +2242,73 @@ PYEOF
 }
 
 cmd_uninstall() {
-    echo -e "${YELLOW}开始彻底卸载 Nyx...${NC}"
+    echo -e "${YELLOW}开始卸载 Nyx...${NC}"
+    local cleaned="" retained="" failed=""
+
+    # 先读安装标记 (删 CONF_DIR 前)
+    local acme_by_nyx acme_domain deps_installed
+    acme_by_nyx=$(manifest_get "ACME_INSTALLED_BY_NYX")
+    acme_domain=$(manifest_get "ACME_DOMAIN")
+    deps_installed=$(manifest_get "DEPS_INSTALLED")
+
     stop_all_services
     stop_sub_server
     rollback_all_firewall_ports
-
-    if command -v dpkg >/dev/null 2>&1 && dpkg -s mita >/dev/null 2>&1; then
-        dpkg -r mita >/dev/null 2>&1 || true
+    cleaned="${cleaned}\n  - systemd 服务与进程 (含 nyx-hy2-hop)"
+    if [ -n "$NYX_FW_ROLLBACK_FAILED" ]; then
+        failed="${failed}\n  - 防火墙规则残留:${NYX_FW_ROLLBACK_FAILED} (手动: iptables -D INPUT -p <协议> --dport <端口> -j ACCEPT)"
+    else
+        cleaned="${cleaned}\n  - 防火墙放行规则与 Hy2 跳跃 DNAT (按台账回滚并校验)"
     fi
 
-    rm -rf "$WORK_DIR" "$CONF_DIR" "$WEB_ROOT" "$SYSCTL_CONF" /etc/mita /var/run/mita /var/cache/mita "$BIN_LINK"
+    if command -v dpkg >/dev/null 2>&1 && dpkg -s mita >/dev/null 2>&1; then
+        if dpkg -r mita >/dev/null 2>&1 && ! dpkg -s mita >/dev/null 2>&1; then
+            cleaned="${cleaned}\n  - mita 系统包"
+        else
+            failed="${failed}\n  - mita 系统包卸载失败 (手动: dpkg -r mita)"
+        fi
+    fi
+
+    # acme.sh: Nyx 安装则整清 (含续期 cron), 用户原有则只清 Nyx 域名项
+    if [ -d /root/.acme.sh ]; then
+        if [ "$acme_by_nyx" = "1" ]; then
+            crontab -l 2>/dev/null | grep -v "acme.sh" | crontab - 2>/dev/null || true
+            rm -rf /root/.acme.sh
+            cleaned="${cleaned}\n  - acme.sh 本体、证书与续期 cron (Nyx 安装)"
+        elif [ -n "$acme_domain" ]; then
+            rm -rf "/root/.acme.sh/${acme_domain}" "/root/.acme.sh/${acme_domain}_ecc"
+            retained="${retained}\n  - 用户原有 acme.sh (已仅删除 Nyx 域名 ${acme_domain} 的证书目录)"
+        else
+            retained="${retained}\n  - /root/.acme.sh (无 Nyx 安装标记, 未动)"
+        fi
+    fi
+
+    # sysctl: 有快照还原运行时值, 无快照如实说明
+    if restore_sysctl; then
+        cleaned="${cleaned}\n  - 内核调优运行时参数 (已按部署前快照还原)"
+    else
+        retained="${retained}\n  - 内核调优运行时参数无部署前快照, 将在重启后恢复系统默认"
+    fi
+
+    rm -rf "$WORK_DIR" "$CONF_DIR" "$WEB_ROOT" "$SYSCTL_CONF" /etc/mita /var/run/mita /var/cache/mita "$BIN_LINK" "${BIN_LINK}.bak"
     sysctl --system >/dev/null 2>&1 || true
-    echo -e "${GREEN}✔ 卸载完成！所有 Nyx 代理服务、端口跳跃、防火墙规则、内核调优与配置文件已无痕清理。${NC}"
+    cleaned="${cleaned}\n  - ${WORK_DIR} ${CONF_DIR} ${WEB_ROOT} ${SYSCTL_CONF} ${BIN_LINK}"
+
+    [ -n "$deps_installed" ] && retained="${retained}\n  - 系统依赖包 (${deps_installed}) 与系统共享, 未删除"
+    retained="${retained}\n  - systemd journal 历史日志 (可自行 journalctl --vacuum-time=1d)"
+    retained="${retained}\n  - 云厂商安全组放行规则 (Nyx 无法感知, 请手动回收)"
+    retained="${retained}\n  - 客户端已导入的节点配置 (请在设备上删除)"
+
+    echo -e "\n${BOLD}卸载报告${NC}"
+    echo -e "${GREEN}已清理:${NC}${cleaned}"
+    echo -e "${YELLOW}保留项 (及原因):${NC}${retained}"
+    if [ -n "$failed" ]; then
+        echo -e "${RED}清理失败:${NC}${failed}"
+        exit 1
+    fi
+    echo -e "${GREEN}✔ 卸载完成。${NC}"
     exit 0
 }
-
-# ------------------------------------------------------------------------------
-# 协议解析函数（支持方案 A/B/C 或数字编号 "1 3 5"）
-# ------------------------------------------------------------------------------
-P_REALITY_VISION=0; P_HY2=0; P_ARGO=0; P_TUIC=0; P_ANYTLS=0
-P_REALITY_GRPC=0; P_SNELL=0; P_MIERU=0; P_SUDOKU=0; P_SS=0
 
 reset_protocol_flags() {
     P_REALITY_VISION=0; P_HY2=0; P_ARGO=0; P_TUIC=0; P_ANYTLS=0
@@ -3619,6 +3740,29 @@ ${legacy_block}
 EOF
     chmod 600 "${WORK_DIR}/info.txt"
     rm -f "${WORK_DIR}/extra_lines.txt"
+
+    # 部署结尾健康检查: 逐服务验活, 部分失败如实汇总 (不再无条件报成功)
+    local health_ok=0 health_fail=""
+    if has_systemd; then
+        sleep 2
+        local u
+        for u in nyx-singbox nyx-argo-router nyx-cloudflared nyx-snell nyx-sudoku mita; do
+            if systemctl list-unit-files 2>/dev/null | grep -q "^${u}\.service"; then
+                if systemctl is-active --quiet "${u}.service"; then
+                    health_ok=$((health_ok + 1))
+                else
+                    health_fail="${health_fail} ${u}"
+                fi
+            fi
+        done
+    fi
+    if [ -n "$health_fail" ]; then
+        echo -e "\n${YELLOW}⚠ 部署完成但以下服务未处于运行状态:${health_fail}${NC}"
+        echo -e "  排查: journalctl -u <服务名> -n 50 --no-pager ; 或运行 nyx status 查看状态。"
+        echo "健康检查: ${health_ok} 个服务运行中, 异常:${health_fail}" >> "${WORK_DIR}/info.txt"
+    elif [ $health_ok -gt 0 ]; then
+        echo "健康检查: ${health_ok} 个服务全部运行中。" >> "${WORK_DIR}/info.txt"
+    fi
 
     show_progress 100 "全部所选协议部署完成！"
     sleep 0.5
