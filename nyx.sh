@@ -177,6 +177,77 @@ get_github_latest_tag() {
     fi
 }
 
+# ------------------------------------------------------------------------------
+# 组件版本锁定与供应链校验 (v1.0.3 M1)
+# 升级组件 = 改版本号 + 同步更新对应 sha256 (取自上游 Release 资产 digest)。
+# 校验失败一律中止该组件下载并明确报错, 绝不落盘未校验文件。
+# ------------------------------------------------------------------------------
+PIN_SINGBOX_VER="1.14.10"
+PIN_CLOUDFLARED_VER="2026.12.2"
+PIN_SNELL_VER="4.1.1"
+PIN_MIERU_VER="3.41.0"
+PIN_SUDOKU_TAG="v0.5.2-2"
+PIN_ACME_VER="3.1.8"
+
+pinned_sha256() {
+    # $1=组件 $2=架构标识; 输出期望 sha256, 无锁定记录时输出空
+    case "$1:$2" in
+        sing-box:linux-amd64)    echo "735c69efe07748af75f29ab5cb6c75b233980cc8591cb8439b037e2d1d1d00ef" ;;
+        sing-box:linux-arm64)    echo "93eb704158172adbc85b44670a3dc547db43efd4613a99400e84fdc079de7578" ;;
+        sing-box:linux-armv7)    echo "5f33cc0f630952d4440ab578e52155c58db344dfaaae1375c91af99ae8f40f4f" ;;
+        sing-box:linux-386)      echo "39051cf7d85e3aef7014da400f612a0ead7d953250b73864cf7686a4040dacbd" ;;
+        cloudflared:linux-amd64) echo "758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2" ;;
+        cloudflared:linux-arm64) echo "4dcab96c353485a9b7f3919c2762f2875560553469460c821a696b6f16e2d947" ;;
+        cloudflared:linux-arm)   echo "e175a36a85d351d0eb2078bd1f7b7b1ce65330644ab85ce30849244f4eb60010" ;;
+        cloudflared:linux-386)   echo "ebd67ce26bd6853563b4c1d54ab08f9a48dae125a5de07fd3274c9e1dccc85a2" ;;
+        snell:linux-amd64)       echo "cc2271b79c7506888b34e651e8741b3aa7fc7d5f60aa65ef8bb096f3313a193b" ;;
+        snell:linux-aarch64)     echo "38d4cdc03dcdb3608af8594df83e1795265167fafc5d802f815148908902d758" ;;
+        snell:linux-armv7l)      echo "d00b98ed803be4039f0f0630b810932cd3d3d87ee3e6ed224106fdc63347d8e6" ;;
+        snell:linux-i386)        echo "09579fceebf69ff291453b8e252a9f74c7ca82246ec8572a6e2376008df25ae1" ;;
+        mieru:amd64)             echo "beaf10829015bc7edebdbdd4dc5cbe1a522f4dbb244ab38f3c97508906b0bd99" ;;
+        mieru:arm64)             echo "786289b8be6a876ba6c6e107077d5895c5f1bd33ff5f96508f61af1e85c4046d" ;;
+        sudoku:linux-amd64)      echo "60d7332cce3e7487d05b053a59e34d757e0aec9641739a16b97a550d13dfb876" ;;
+        sudoku:linux-arm64)      echo "9359af0ecbb0a13d87243ece4b71671d405b0ff4772a44d764dd9663f2e9b9b4" ;;
+        acme:tarball)            echo "86aaff8ad8b4fd1c93a3fd376d2f7a90640d904fd84ccb28fdb60bdd72a1a3a7" ;;
+        *) echo "" ;;
+    esac
+}
+
+sha256_of() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" 2>/dev/null | awk '{print $1}'
+    else
+        python3 -c "import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest())" "$1" 2>/dev/null
+    fi
+}
+
+# 下载到临时文件 -> sha256 校验 -> 原子替换目标; 任一步失败返回 1 且不触碰目标
+# $1=URL $2=目标路径 $3=期望 sha256 (空=无锁定记录, 拒绝下载)
+download_verified() {
+    local url="$1" dest="$2" want="$3"
+    if [ -z "$want" ]; then
+        echo -e "\n${RED}供应链校验: ${dest##*/} 无锁定校验和记录, 已拒绝下载 (架构可能不受支持)。${NC}" >&2
+        return 1
+    fi
+    local tmp="${dest}.download.$$"
+    rm -f "$tmp"
+    if ! curl -fsSL --connect-timeout 15 "$url" -o "$tmp"; then
+        echo -e "\n${RED}下载失败: ${url}${NC}" >&2
+        rm -f "$tmp"
+        return 1
+    fi
+    local got
+    got=$(sha256_of "$tmp")
+    if [ "$got" != "$want" ]; then
+        echo -e "\n${RED}供应链校验失败: ${dest##*/} sha256 不匹配, 已丢弃下载文件。${NC}" >&2
+        echo -e "  期望: ${want}\n  实际: ${got:-<无法计算>}" >&2
+        rm -f "$tmp"
+        return 1
+    fi
+    mv -f "$tmp" "$dest"
+    return 0
+}
+
 detect_arch() {
     case "$(uname -m)" in
         x86_64|x64|amd64)
@@ -272,59 +343,62 @@ cmd_version() {
 }
 
 cmd_self_update() {
-    echo -e "${CYAN}正在检查 Nyx 脚本更新...${NC}"
-    if [[ "$REPO_RAW_URL" == *"YOUR_GITHUB_USER"* ]]; then
-        echo -e "${YELLOW}提示：当前脚本中的 REPO_RAW_URL 仍为默认占位地址。${NC}"
-        echo -e "请先将 nyx.sh 上传至你的 GitHub 仓库，并将脚本内的 REPO_RAW_URL 修改为你的 Raw 链接。"
+    echo -e "${CYAN}正在检查 Nyx 脚本更新 (Release 渠道 + SHA256SUMS 校验)...${NC}"
+    local repo_slug="zwaxdapkun/Nyx"
+    local latest_tag
+    latest_tag=$(get_github_latest_tag "$repo_slug" "")
+    if [ -z "$latest_tag" ]; then
+        echo -e "${RED}无法获取最新 Release 版本，请检查网络连接。${NC}"
         return 1
     fi
-
-    mkdir -p "$WORK_DIR"
-    local tmp_script="${WORK_DIR}/nyx_update.tmp.sh"
-    if ! curl -fsSL --connect-timeout 10 "${REPO_RAW_URL}?t=$(date +%s)" -o "$tmp_script"; then
-        echo -e "${RED}下载远端脚本失败，请检查网络连接或仓库地址是否正确。${NC}"
-        rm -f "$tmp_script"
-        return 1
-    fi
-
-    local remote_ver
-    remote_ver=$(grep -m 1 '^NYX_VERSION=' "$tmp_script" | sed -E 's/^NYX_VERSION="([^"]+)".*/\1/' || true)
-    if [ -z "$remote_ver" ]; then
-        echo -e "${RED}远端文件内容异常（未检测到 NYX_VERSION 标识），已中止更新。${NC}"
-        rm -f "$tmp_script"
-        return 1
-    fi
-
-    if ! bash -n "$tmp_script" >/dev/null 2>&1; then
-        echo -e "${RED}远端脚本语法预检未通过，已拒绝覆盖本地命令以确保安全！${NC}"
-        rm -f "$tmp_script"
-        return 1
-    fi
-
+    local remote_ver="${latest_tag#v}"
     local cmp
     cmp=$(compare_semver "$NYX_VERSION" "$remote_ver" 2>/dev/null || echo "eq")
-    echo -e "  本地版本: ${YELLOW}v${NYX_VERSION}${NC}  --->  远端版本: ${GREEN}v${remote_ver}${NC}"
-
+    echo -e "  本地版本: ${YELLOW}v${NYX_VERSION}${NC}  --->  最新 Release: ${GREEN}v${remote_ver}${NC}"
+    if [ "$cmp" = "lt" ]; then
+        echo -e "${YELLOW}最新 Release 低于本地版本，已拒绝降级覆盖。${NC}"
+        return 0
+    fi
     if [ "$cmp" = "eq" ]; then
         local force_upd=""
         prompt_read "当前已是最新版本，是否仍强制覆盖更新? [y/N]: " force_upd
         if [[ ! "${force_upd:-N}" =~ ^[Yy]$ ]]; then
-            rm -f "$tmp_script"
             echo -e "${GREEN}已取消覆盖。${NC}"
             return 0
         fi
     fi
 
+    mkdir -p "$WORK_DIR"
+    local tmp_script="${WORK_DIR}/nyx_update.tmp.sh"
+    local sums_file="${WORK_DIR}/SHA256SUMS.tmp"
+    if ! curl -fsSL --connect-timeout 15 \
+            "https://github.com/${repo_slug}/releases/download/${latest_tag}/SHA256SUMS" -o "$sums_file"; then
+        echo -e "${RED}该 Release 未附 SHA256SUMS，无法校验，已中止更新。${NC}"
+        rm -f "$sums_file"
+        return 1
+    fi
+    local want_sha
+    want_sha=$(awk '$2 ~ /(^|\/)nyx\.sh$/ {print $1}' "$sums_file" | head -n 1)
+    rm -f "$sums_file"
+    if ! download_verified "https://raw.githubusercontent.com/${repo_slug}/${latest_tag}/nyx.sh" \
+            "$tmp_script" "$want_sha"; then
+        echo -e "${RED}远端脚本下载或校验失败，已中止更新，本地命令未受影响。${NC}"
+        rm -f "$tmp_script"
+        return 1
+    fi
+    if ! bash -n "$tmp_script" >/dev/null 2>&1; then
+        echo -e "${RED}远端脚本语法预检未通过，已拒绝覆盖本地命令以确保安全！${NC}"
+        rm -f "$tmp_script"
+        return 1
+    fi
+    cp -f "$BIN_LINK" "${BIN_LINK}.bak" 2>/dev/null || true
     cp -f "$tmp_script" "$BIN_LINK"
     chmod +x "$BIN_LINK"
     rm -f "$tmp_script"
-    echo -e "${GREEN}✔ Nyx 已安全更新至 v${remote_ver}！原有配置与密钥均已完整保留。${NC}"
+    echo -e "${GREEN}✔ Nyx 已安全更新至 v${remote_ver} (校验和已验证，旧版备份于 ${BIN_LINK}.bak)。${NC}"
     echo -e "${CYAN}下次直接运行 nyx 即可使用新版本。${NC}"
 }
 
-# ------------------------------------------------------------------------------
-# 公网 IP 探测
-# ------------------------------------------------------------------------------
 get_server_ip() {
     local ip=""
     ip=$(ip route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}')
@@ -1690,7 +1764,15 @@ issue_tls_certificate() {
     if [ "$mode" = "acme" ] && [ -n "$domain" ]; then
         show_progress 54 "正在为域名 ${domain} 申请 Let's Encrypt 正式证书..."
         if [ ! -x /root/.acme.sh/acme.sh ]; then
-            curl -fsSL https://get.acme.sh | sh -s email="admin@${domain}" >/dev/null 2>&1 || true
+            local acme_tar="${WORK_DIR}/acme.tar.gz"
+            if download_verified "https://github.com/acmesh-official/acme.sh/archive/refs/tags/${PIN_ACME_VER}.tar.gz" \
+                    "$acme_tar" "$(pinned_sha256 acme tarball)"; then
+                tar -xzf "$acme_tar" -C "$WORK_DIR" >/dev/null 2>&1 || true
+                if [ -x "${WORK_DIR}/acme.sh-${PIN_ACME_VER}/acme.sh" ]; then
+                    (cd "${WORK_DIR}/acme.sh-${PIN_ACME_VER}" && ./acme.sh --install -m "admin@${domain}" >/dev/null 2>&1) || true
+                fi
+                rm -rf "${WORK_DIR}/acme.sh-${PIN_ACME_VER}" "$acme_tar"
+            fi
         fi
         if [ -x /root/.acme.sh/acme.sh ]; then
             open_firewall_port 80 "tcp"
@@ -1981,29 +2063,62 @@ cmd_restart() {
 
 cmd_update_core() {
     detect_arch
-    echo -e "${CYAN}正在检查并更新已安装的核心组件...${NC}"
+    echo -e "${CYAN}正在检查并更新已安装的核心组件 (锁定版本 + sha256 校验)...${NC}"
+    local any_fail=0
     if [ -x "${WORK_DIR}/sing-box" ]; then
-        local sb_tag sb_ver
-        sb_tag=$(get_github_latest_tag "SagerNet/sing-box" "v1.12.12")
-        sb_ver="${sb_tag#v}"
-        echo -e "  正在更新 Sing-box 至 v${sb_ver}..."
-        has_systemd && systemctl stop nyx-singbox.service >/dev/null 2>&1 || true
-        curl -fsSL "https://github.com/SagerNet/sing-box/releases/download/v${sb_ver}/sing-box-${sb_ver}-${ARCH_SB}.tar.gz" -o "${WORK_DIR}/sb.tar.gz" && \
-        tar -xzf "${WORK_DIR}/sb.tar.gz" -C "${WORK_DIR}" >/dev/null 2>&1 && \
-        mv -f "${WORK_DIR}/sing-box-${sb_ver}-${ARCH_SB}/sing-box" "${WORK_DIR}/sing-box" && \
-        chmod +x "${WORK_DIR}/sing-box"
+        local sb_ver="$PIN_SINGBOX_VER"
+        echo -e "  Sing-box -> v${sb_ver} (下载校验中, 旧服务保持运行)..."
+        if download_verified "https://github.com/SagerNet/sing-box/releases/download/v${sb_ver}/sing-box-${sb_ver}-${ARCH_SB}.tar.gz" \
+                "${WORK_DIR}/sb.tar.gz" "$(pinned_sha256 sing-box "$ARCH_SB")" \
+            && tar -xzf "${WORK_DIR}/sb.tar.gz" -C "$WORK_DIR" >/dev/null 2>&1 \
+            && [ -x "${WORK_DIR}/sing-box-${sb_ver}-${ARCH_SB}/sing-box" ]; then
+            cp -f "${WORK_DIR}/sing-box" "${WORK_DIR}/sing-box.bak" 2>/dev/null || true
+            has_systemd && systemctl stop nyx-singbox.service >/dev/null 2>&1 || true
+            mv -f "${WORK_DIR}/sing-box-${sb_ver}-${ARCH_SB}/sing-box" "${WORK_DIR}/sing-box"
+            chmod +x "${WORK_DIR}/sing-box"
+            has_systemd && systemctl start nyx-singbox.service >/dev/null 2>&1 || true
+            sleep 2
+            if has_systemd && ! systemctl is-active --quiet nyx-singbox.service; then
+                echo -e "  ${RED}✗ Sing-box 新版本启动失败, 已回滚至上一版本。${NC}"
+                mv -f "${WORK_DIR}/sing-box.bak" "${WORK_DIR}/sing-box" 2>/dev/null || true
+                chmod +x "${WORK_DIR}/sing-box" 2>/dev/null || true
+                systemctl start nyx-singbox.service >/dev/null 2>&1 || true
+                any_fail=1
+            else
+                echo -e "  ${GREEN}✓ Sing-box 更新完成: $(${WORK_DIR}/sing-box version 2>/dev/null | head -n 1)${NC}"
+            fi
+        else
+            echo -e "  ${RED}✗ Sing-box 下载/校验失败, 旧版本未受影响。${NC}"
+            any_fail=1
+        fi
         rm -rf "${WORK_DIR}/sing-box-${sb_ver}-${ARCH_SB}" "${WORK_DIR}/sb.tar.gz"
-        has_systemd && systemctl start nyx-singbox.service >/dev/null 2>&1 || true
-        echo -e "  ${GREEN}✓ Sing-box 更新完成：$(${WORK_DIR}/sing-box version 2>/dev/null | head -n 1)${NC}"
     fi
     if [ -x "${WORK_DIR}/cloudflared" ]; then
-        echo -e "  正在更新 Cloudflared..."
-        has_systemd && systemctl stop nyx-cloudflared.service >/dev/null 2>&1 || true
-        curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-${ARCH_CF}" -o "${WORK_DIR}/cloudflared" && \
-        chmod +x "${WORK_DIR}/cloudflared"
-        has_systemd && systemctl start nyx-cloudflared.service >/dev/null 2>&1 || true
-        echo -e "  ${GREEN}✓ Cloudflared 更新完成${NC}"
+        echo -e "  Cloudflared -> ${PIN_CLOUDFLARED_VER} (下载校验中, 旧服务保持运行)..."
+        if download_verified "https://github.com/cloudflare/cloudflared/releases/download/${PIN_CLOUDFLARED_VER}/cloudflared-${ARCH_CF}" \
+                "${WORK_DIR}/cloudflared.new" "$(pinned_sha256 cloudflared "$ARCH_CF")"; then
+            cp -f "${WORK_DIR}/cloudflared" "${WORK_DIR}/cloudflared.bak" 2>/dev/null || true
+            has_systemd && systemctl stop nyx-cloudflared.service >/dev/null 2>&1 || true
+            mv -f "${WORK_DIR}/cloudflared.new" "${WORK_DIR}/cloudflared"
+            chmod +x "${WORK_DIR}/cloudflared"
+            has_systemd && systemctl start nyx-cloudflared.service >/dev/null 2>&1 || true
+            sleep 2
+            if has_systemd && ! systemctl is-active --quiet nyx-cloudflared.service; then
+                echo -e "  ${RED}✗ Cloudflared 新版本启动失败, 已回滚至上一版本。${NC}"
+                mv -f "${WORK_DIR}/cloudflared.bak" "${WORK_DIR}/cloudflared" 2>/dev/null || true
+                chmod +x "${WORK_DIR}/cloudflared" 2>/dev/null || true
+                systemctl start nyx-cloudflared.service >/dev/null 2>&1 || true
+                any_fail=1
+            else
+                echo -e "  ${GREEN}✓ Cloudflared 更新完成${NC}"
+            fi
+        else
+            echo -e "  ${RED}✗ Cloudflared 下载/校验失败, 旧版本未受影响。${NC}"
+            any_fail=1
+        fi
     fi
+    [ $any_fail -eq 0 ] || return 1
+    return 0
 }
 
 cmd_switch_outbound() {
@@ -2387,50 +2502,47 @@ deploy_all() {
 
     # 1. 按需下载核心二进制
     if [ $need_singbox -eq 1 ]; then
-        show_progress 25 "正在获取并下载官方 Sing-box 稳定版核心..."
-        local sb_tag sb_ver
-        sb_tag=$(get_github_latest_tag "SagerNet/sing-box" "v1.12.12")
-        sb_ver="${sb_tag#v}"
-        curl -fsSL "https://github.com/SagerNet/sing-box/releases/download/v${sb_ver}/sing-box-${sb_ver}-${ARCH_SB}.tar.gz" -o sb.tar.gz
-        tar -xzf sb.tar.gz >/dev/null 2>&1
-        mv -f "sing-box-${sb_ver}-${ARCH_SB}/sing-box" "${WORK_DIR}/sing-box"
-        chmod +x "${WORK_DIR}/sing-box"
-        rm -rf "sing-box-${sb_ver}-${ARCH_SB}" sb.tar.gz
-        [ ! -x "${WORK_DIR}/sing-box" ] && { echo -e "\n${RED}Sing-box 下载失败，请检查服务器 GitHub 连通性。${NC}"; exit 1; }
+        show_progress 25 "正在下载 Sing-box v${PIN_SINGBOX_VER} 核心 (sha256 校验)..."
+        local sb_ver="$PIN_SINGBOX_VER"
+        if download_verified "https://github.com/SagerNet/sing-box/releases/download/v${sb_ver}/sing-box-${sb_ver}-${ARCH_SB}.tar.gz" \
+                "${WORK_DIR}/sb.tar.gz" "$(pinned_sha256 sing-box "$ARCH_SB")"; then
+            tar -xzf "${WORK_DIR}/sb.tar.gz" -C "$WORK_DIR" >/dev/null 2>&1
+            mv -f "${WORK_DIR}/sing-box-${sb_ver}-${ARCH_SB}/sing-box" "${WORK_DIR}/sing-box" 2>/dev/null || true
+            chmod +x "${WORK_DIR}/sing-box" 2>/dev/null || true
+        fi
+        rm -rf "${WORK_DIR}/sing-box-${sb_ver}-${ARCH_SB}" "${WORK_DIR}/sb.tar.gz"
+        [ ! -x "${WORK_DIR}/sing-box" ] && { echo -e "\n${RED}Sing-box 下载或校验失败，已中止部署 (未落盘未校验文件)。${NC}"; exit 1; }
     fi
 
     if [ $P_ARGO -eq 1 ]; then
-        show_progress 34 "正在下载 Cloudflare Argo 组件 (cloudflared)..."
-        curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-${ARCH_CF}" -o "${WORK_DIR}/cloudflared"
-        chmod +x "${WORK_DIR}/cloudflared"
-        [ ! -x "${WORK_DIR}/cloudflared" ] && { echo -e "\n${RED}cloudflared 下载失败！${NC}"; exit 1; }
+        show_progress 34 "正在下载 Cloudflare Argo 组件 cloudflared ${PIN_CLOUDFLARED_VER} (sha256 校验)..."
+        download_verified "https://github.com/cloudflare/cloudflared/releases/download/${PIN_CLOUDFLARED_VER}/cloudflared-${ARCH_CF}" \
+            "${WORK_DIR}/cloudflared" "$(pinned_sha256 cloudflared "$ARCH_CF")" || true
+        chmod +x "${WORK_DIR}/cloudflared" 2>/dev/null || true
+        [ ! -x "${WORK_DIR}/cloudflared" ] && { echo -e "\n${RED}cloudflared 下载或校验失败，已中止部署。${NC}"; exit 1; }
     fi
 
     if [ $P_SNELL -eq 1 ]; then
-        show_progress 40 "正在下载官方 Snell v4 服务端..."
-        curl -fsSL "https://dl.nssurge.com/snell/snell-server-v4.1.1-${ARCH_SNELL}.zip" -o snell.zip || true
-        if [ -s snell.zip ] && unzip -t snell.zip >/dev/null 2>&1; then
-            unzip -oq snell.zip -d "${WORK_DIR}/" >/dev/null 2>&1
+        show_progress 40 "正在下载官方 Snell v${PIN_SNELL_VER} 服务端 (sha256 校验)..."
+        download_verified "https://dl.nssurge.com/snell/snell-server-v${PIN_SNELL_VER}-${ARCH_SNELL}.zip" \
+            "${WORK_DIR}/snell.zip" "$(pinned_sha256 snell "$ARCH_SNELL")" || true
+        cd "$WORK_DIR" || exit 1
+        if [ -s "${WORK_DIR}/snell.zip" ] && unzip -t "${WORK_DIR}/snell.zip" >/dev/null 2>&1; then
+            unzip -oq "${WORK_DIR}/snell.zip" -d "${WORK_DIR}/" >/dev/null 2>&1
             chmod +x "${WORK_DIR}/snell-server" 2>/dev/null || true
         fi
-        rm -f snell.zip
+        rm -f "${WORK_DIR}/snell.zip"
     fi
 
     local mita_bin="" mita_systemd=0
     if [ $P_MIERU -eq 1 ]; then
-        show_progress 45 "正在下载官方 Mieru (mita) 服务端..."
-        local mita_tag mita_ver mita_deb_url
-        mita_tag=$(get_github_latest_tag "enfein/mieru" "")
-        mita_ver="${mita_tag#v}"
-        if [ -n "$mita_ver" ]; then
-            mita_deb_url="https://github.com/enfein/mieru/releases/download/${mita_tag}/mita_${mita_ver}_${ARCH_MITA}.deb"
-        else
-            mita_deb_url=$(curl -s "https://api.github.com/repos/enfein/mieru/releases/latest" \
-                | grep -oE "https://github\.com/enfein/mieru/releases/download/[^\"]*mita_[^\"]*_${ARCH_MITA}\.deb" | head -n 1 || true)
-        fi
-        if [ -n "$mita_deb_url" ]; then
+        show_progress 45 "正在下载官方 Mieru (mita) v${PIN_MIERU_VER} 服务端 (sha256 校验)..."
+        local mita_ver="$PIN_MIERU_VER"
+        local mita_deb_url="https://github.com/enfein/mieru/releases/download/v${mita_ver}/mita_${mita_ver}_${ARCH_MITA}.deb"
+        if [ -n "$(pinned_sha256 mieru "$ARCH_MITA")" ]; then
             mkdir -p "${WORK_DIR}/tmp_mita"
-            curl -fsSL "$mita_deb_url" -o "${WORK_DIR}/tmp_mita/mita.deb" || true
+            download_verified "$mita_deb_url" "${WORK_DIR}/tmp_mita/mita.deb" \
+                "$(pinned_sha256 mieru "$ARCH_MITA")" || true
             if [ -s "${WORK_DIR}/tmp_mita/mita.deb" ]; then
                 if command -v dpkg >/dev/null 2>&1 && has_systemd; then
                     dpkg -i "${WORK_DIR}/tmp_mita/mita.deb" >/dev/null 2>&1 || true
@@ -2454,20 +2566,13 @@ deploy_all() {
     fi
 
     if [ $P_SUDOKU -eq 1 ]; then
-        show_progress 50 "正在下载 Sudoku 服务端..."
-        local sudoku_url
-        sudoku_url=$(curl -s "https://api.github.com/repos/SUDOKU-ASCII/sudoku/releases/latest" \
-            | grep -oE "https://github\.com/SUDOKU-ASCII/sudoku/releases/download/[^\"]*${ARCH_SUDOKU}[^\"]*" | head -n 1 || true)
-        if [ -n "$sudoku_url" ]; then
+        show_progress 50 "正在下载 Sudoku ${PIN_SUDOKU_TAG} 服务端 (sha256 校验)..."
+        local sudoku_url="https://github.com/SUDOKU-ASCII/sudoku/releases/download/${PIN_SUDOKU_TAG}/sudoku-${ARCH_SUDOKU}.tar.gz"
+        if [ -n "$(pinned_sha256 sudoku "$ARCH_SUDOKU")" ]; then
             mkdir -p "${WORK_DIR}/tmp_sudoku"
-            if [[ "$sudoku_url" == *.tar.gz ]]; then
-                curl -fsSL "$sudoku_url" -o "${WORK_DIR}/tmp_sudoku/s.tar.gz" || true
+            if download_verified "$sudoku_url" "${WORK_DIR}/tmp_sudoku/s.tar.gz" \
+                    "$(pinned_sha256 sudoku "$ARCH_SUDOKU")"; then
                 tar -xzf "${WORK_DIR}/tmp_sudoku/s.tar.gz" -C "${WORK_DIR}/tmp_sudoku" >/dev/null 2>&1 || true
-            elif [[ "$sudoku_url" == *.zip ]]; then
-                curl -fsSL "$sudoku_url" -o "${WORK_DIR}/tmp_sudoku/s.zip" || true
-                unzip -oq "${WORK_DIR}/tmp_sudoku/s.zip" -d "${WORK_DIR}/tmp_sudoku" >/dev/null 2>&1 || true
-            else
-                curl -fsSL "$sudoku_url" -o "${WORK_DIR}/tmp_sudoku/sudoku" || true
             fi
             local sbin
             sbin=$(find "${WORK_DIR}/tmp_sudoku" -type f -name "*sudoku*" ! -name "*.tar.gz" ! -name "*.zip" 2>/dev/null | head -n 1)
