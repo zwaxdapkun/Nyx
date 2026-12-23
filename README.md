@@ -79,7 +79,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/zwaxdapkun/Nyx/main/nyx.sh)
 > [!TIP]
 > 常规 VPS 与一般跨境线路建议直接按回车选择默认的 **方案 A（VLESS-Reality-Vision + Argo 三路径：VMess / VLESS / Trojan）**，纯 TCP 高稳，兼容主流新老全平台客户端（旧版安卓 Clash Meta 请用 `clash-legacy.yaml`）。
 
-### 2. 无交互极客一行流（支持自动优选 SNI 与优先 443）
+### 2. 无交互极客一行流（支持自动优选 SNI 与 优先 443）
 
 ```bash
 AUTO_MODE=1 PROTOCOLS="A" SNI="auto" PREFER_443=1 bash <(curl -fsSL https://raw.githubusercontent.com/zwaxdapkun/Nyx/main/nyx.sh)
@@ -200,9 +200,9 @@ Nyx 以 root 运行，请在运行前自行审查脚本。v1.0.3 起：
 
 ### `v1.0.2` (2026-12-23)
 * ✨ **单 Argo 隧道三路径复用**：新增标准 `VMess + WS`（AEAD `alterId: 0`），一条隧道零冗余承载 `VMess / VLESS / Trojan` 三协议；`ECH` 改为可选开关（默认关闭以提升弱网与旧客户端开箱率）。
-* 🛡️ **重构默认方案与双 YAML 兼容订阅体系**：默认方案 A 升级为纯 TCP 高稳组合（Hysteria2 降级为可选加速项）；新增现代新协议内核版本提醒，并同步输出自动剔除 AnyTLS/Mieru/Sudoku/ECH 的 **`clash-legacy.yaml`**，全面兼容旧版安卓 Clash Meta（AnyTLS 同步精简字段，规避移动端断流问题）。
+* 🛡️ **重构默认方案与双 YAML 兼容订阅体系**：默认方案 A 升级为纯 TCP 高稳组合（Hysteria2 降级为可选加速项）；新增现代新协议内核版本提醒，并同步输出自动剔除 AnyTLS/Mieru/Sudoku/ECH 的 **`clash-legacy.yaml`**，兼容旧版安卓 Clash Meta（AnyTLS 同步精简字段，规避移动端断流问题）。
 * 🧬 **默认反指纹与安全交付升级**：新增**单机动态随机 AnyTLS `padding_scheme`**；剔除 SNI 内置库中的高频公共靶点；支持标准 TCP **`443`** 空闲检测与优先分配；内置纯 Python 终端二维码（**`nyx qr`**），免明文 HTTP 订阅即可安全扫码导入。
-* 🎨 **TUI 运维面板与仓库文档视觉升级**：全新暗夜紫终端主题、顶部实时状态概览卡片与三组无右边框菜单；README 新增 Mermaid 架构图、原生 Callout 提示框、协议×客户端兼容矩阵与折叠收纳。
+* 🎨 **TUI 运维面板与仓库文档视觉升级**：暗夜紫终端主题、顶部实时状态概览卡片与三组无右边框菜单；README 新增 Mermaid 架构图、原生 Callout 提示框、协议×客户端兼容矩阵与折叠收纳。
 
 <details>
 <summary>📜 展开查看历史版本记录 (v1.0.0 – v1.0.1)</summary>
