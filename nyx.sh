@@ -16,7 +16,7 @@
 #      - 全球 30 独立大站并发体检 + /24 同网段邻居扫描 + 自定义域名 4 重体检
 #      - 单机动态随机 AnyTLS padding_scheme + 标准 TCP 443 空闲优先分配
 #      - 零依赖纯 Python 终端二维码（免公网明文 HTTP 订阅即可安全扫码导入）
-#   5. 长效运维：语义化版本 | 语法预检自更新 | Systemd 自启 | 100% 无痕防火墙回滚
+#   5. 长效运维：语义化版本 | 语法预检自更新 | Systemd 自启 | 防火墙台账回滚（卸载含校验与报告）
 # ==============================================================================
 
 set -u
@@ -25,13 +25,13 @@ export PATH=$PATH:/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin
 # ------------------------------------------------------------------------------
 # 版本与仓库元数据（每次迭代升级仅需递增 NYX_VERSION 与 NYX_BUILD_DATE）
 # ------------------------------------------------------------------------------
-NYX_VERSION="1.0.2"
+NYX_VERSION="1.0.3"
 NYX_BUILD_DATE="2026-12-23"
 NYX_CHANNEL="stable"
 # 【上传到你的 GitHub 仓库后，请将下方链接修改为你的仓库 Raw 地址】
 REPO_RAW_URL="https://raw.githubusercontent.com/zwaxdapkun/Nyx/main/nyx.sh"
 
-# 全局路径规范（100% 统一为 Nyx 命名空间）
+# 全局路径规范（统一为 Nyx 命名空间）
 WORK_DIR="/opt/nyx"
 CONF_DIR="/etc/nyx"
 WEB_ROOT="/var/www/nyx"
@@ -1446,7 +1446,7 @@ EOF
 }
 
 # ------------------------------------------------------------------------------
-# 防火墙与 Hysteria2 端口跳跃管理（全部记录，卸载时 100% 精准回滚）
+# 防火墙与 Hysteria2 端口跳跃管理（全部记录，卸载时按台账回滚并校验）
 # ------------------------------------------------------------------------------
 open_firewall_port() {
     local port="$1"
@@ -2351,7 +2351,7 @@ warn_modern_protocols() {
         echo -e "  ${DIM}你已选择现代新协议 (AnyTLS / Mieru / Sudoku)，需要客户端内核支持：${NC}"
         echo -e "  ${CYAN}· 安卓 Clash Meta (CMFA) v2.11+ (内置 Mihomo 1.19+)${NC}"
         echo -e "  ${CYAN}· Clash Verge Rev / FlClash / Shadowrocket v2.2.80+ / v2rayN (Sing-box 1.12+)${NC}"
-        echo -e "  ${GREEN}✔ Nyx 将同步输出剔除新协议的 clash-legacy.yaml，供旧版安卓 Clash Meta 零报错导入。${NC}"
+        echo -e "  ${GREEN}✔ Nyx 将同步输出剔除新协议的 clash-legacy.yaml，供旧版安卓 Clash Meta 平滑导入。${NC}"
     fi
 }
 
@@ -2418,7 +2418,7 @@ interactive_wizard() {
     # 2. 协议选择
     echo -e "\n${BRAND}${BOLD}[步骤 2/5]${NC} ${BOLD}请选择要安装的协议组合${NC}"
     echo -e "  ${GREEN}A.${NC} ${BOLD}全平台高稳纯 TCP 组合 ${GREEN}(默认推荐)${NC}"
-    echo -e "     ${DIM}└─ VLESS-Reality-Vision + Argo三路径(VMess/VLESS/Trojan) · 100%兼容新老客户端${NC}"
+    echo -e "     ${DIM}└─ VLESS-Reality-Vision + Argo三路径(VMess/VLESS/Trojan) · 兼容主流新老客户端${NC}"
     echo -e "  ${CYAN}B.${NC} ${BOLD}现代双 TCP 抗特征组合${NC}"
     echo -e "     ${DIM}└─ VLESS-Reality-Vision + AnyTLS(动态随机填充) + Argo三路径 · 附带老版兼容订阅${NC}"
     echo -e "  ${YELLOW}C.${NC} ${BOLD}极简直连 + 可选加速组合${NC}"
@@ -3857,7 +3857,7 @@ show_management_menu() {
         echo ""
         echo -e "  ${BRAND}[ 系统维护 ]${NC}"
         echo -e "  ${YELLOW}10.${NC} 更新核心 (Sing-box / Argo)   ${YELLOW}11.${NC} 检查版本与在线自更新 Nyx"
-        echo -e "  ${RED}12.${NC} 彻底卸载并无痕回滚规则        ${DIM}0. 退出面板${NC}"
+        echo -e "  ${RED}12.${NC} 彻底卸载并回滚规则（含清理报告）        ${DIM}0. 退出面板${NC}"
         print_divider
 
         local opt=""
