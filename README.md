@@ -11,12 +11,14 @@
 
 # Nyx
 
-**轻量克制、按需组装、高隐蔽性的现代 Linux VPS 代理部署与运维套件**
+**面向普通 Linux VPS 的零域名友好、纯单核极简、默认反指纹且全端兼容的代理部署与运维套件**
 
-[![Version](https://img.shields.io/badge/Version-v1.0.1-7c3aed?style=flat-square)](https://github.com/zwaxdapkun/Nyx/releases)
+[![Version](https://img.shields.io/badge/Version-v1.0.2-7c3aed?style=flat-square)](https://github.com/YOUR_GITHUB_USER/Nyx/releases)
 [![Core](https://img.shields.io/badge/Core-Sing--box%201.12%2B%20%7C%20Argo-0ea5e9?style=flat-square)](https://github.com/SagerNet/sing-box)
 [![Platform](https://img.shields.io/badge/OS-Debian%20%7C%20Ubuntu%20%7C%20CentOS%20%7C%20Alpine-10b981?style=flat-square)](#)
 [![Arch](https://img.shields.io/badge/Arch-amd64%20%7C%20arm64%20%7C%20armv7%20%7C%20386-f59e0b?style=flat-square)](#)
+
+[快速开始](#-快速开始) · [系统架构](#-系统架构) · [协议与客户端兼容](#-协议与客户端兼容矩阵) · [运维面板与命令](#-运维命令与管理面板) · [更新日志](#-版本迭代记录)
 
 </div>
 
@@ -24,81 +26,113 @@
 
 ## ✨ 为什么选择 Nyx？
 
-市面上的“全家桶”脚本往往把十几种协议一股脑塞进服务器，不仅占用内存、拉满暴露面，还常伴随明文长期暴露订阅、重启掉线和卸载残留防火墙规则等问题。
+常规代理部署工具往往走向两个极端：要么将十余种协议一股脑塞进服务器导致端口暴露面大、卸载残留多，要么强绑定域名与复杂反代架构而抬高使用门槛。
 
-**Nyx** 专为 **常规跨境线路的普通 Linux VPS** 与 **NAT 小鸡** 深度设计，坚持**按需安装、安全隔离、开机自启、无痕回滚**四大工程原则：
+**Nyx** 专为 **常规 VPS、普通 Linux VPS 与 NAT 小鸡** 设计，坚守 **纯单核极简、按需组装、默认反指纹、全端零报错兼容与无痕回滚** 五大工程准则：
 
-* 🧩 **真正模块化按需部署**：提供 4 套场景化预设方案 + 10 种主流/前沿协议自由勾选。**未勾选的协议不下载二进制、不放行端口、不拉起进程**。
-* 🕵️ **内置自主 SNI 智能优选与热更换引擎**：无需依赖外部脚本，一键实现**全球 30 大厂并发测速**、**本机 `/24` 同网段隐蔽邻居扫描**与**自定义域名 4 重体检**（TLS 1.3 / ALPN `h2` / `X25519` / 证书合规），并支持不改端口与密钥的**无损热更换 Reality SNI**。
-* 🔐 **生产级安全设计**：每条协议独立随机凭证与离散随机端口；支持自签证书与 `acme.sh` Let's Encrypt 正式证书双模式；订阅服务禁止目录遍历，默认 **15 分钟自动关闭并撤回防火墙规则**。
-* 🚀 **常规跨境线路深度调优**：自动启用 BBR + FQ、按物理内存自适应读写缓冲（常规 VPS 自动启用 32MB 大窗口）、开启 `tcp_mtu_probing` 抗 MTU 黑洞；支持 **Hysteria2 UDP 端口跳跃**抗晚高峰限速；生成的 Mihomo/Clash 配置内置 **DoH + ECH + 自动测速 + 国内直连分流**。
-* ⚙️ **长效运维与版本机制**：原生适配 Sing-box 1.12+ 新版配置规范；全组件托管至 `systemd` 实现重启自恢复；支持重装保留原端口与密钥；内置 `nyx` 中文运维面板与带语法预检的 `nyx self-update` 在线自更新机制。
+* 🧩 **零域名开箱 + 有域名平滑进阶**：无需域名即可在 1 分钟内跑通纯 TCP 高稳直连与 Argo 三路径兜底；拥有自有域名时可无缝启用 ACME 正式证书与固定 Argo 隧道，无需更换整套架构。
+* 🧬 **默认反静态指纹加固**：摒弃“千机一面”的默认模板——每台服务器独立生成离散随机端口、随机凭证、随机隧道路径与**单机动态随机 AnyTLS 填充策略 (`padding_scheme`)**；自动剔除高频公共靶点 SNI，并在标准 `443` 端口空闲时优先提示复用。
+* 🕵️ **内置自主 SNI 智能优选引擎**：零外部脚本依赖，集成全球 30 独立大站并发测速、本机 `/24` 同网段冷门邻居扫描与自定义域名 4 重体检（TLS 1.3 / ALPN `h2` / `X25519` / 证书合规），支持不改端口与密钥的**无损热更换**。
+* 📱 **双 YAML 兼容订阅 + 终端安全扫码**：同步输出 **`clash.yaml`**（现代全功能版）与 **`clash-legacy.yaml`**（自动剔除 AnyTLS/Mieru/Sudoku/ECH，解决旧版安卓 Clash Meta 导入即整份报错的痛点）；内置纯 Python 终端二维码（`nyx qr`），无需公网明文 HTTP 订阅即可直接扫码导入。
+* 🧹 **100% 模块化与无痕回滚**：未勾选的协议不下载二进制、不放行端口、不拉起进程；原生适配 Sing-box 1.12+ 规范，全组件托管至 `systemd` 开机自启，卸载时自动精准撤回所有防火墙与端口跳跃规则。
+
+---
+
+## 🏗️ 系统架构
+
+```mermaid
+flowchart LR
+    Client["全平台客户端<br/>(Clash Verge / CMFA / Shadowrocket / v2rayN)"]
+
+    subgraph Direct["直连 TCP 抗封锁通道"]
+        RV["VLESS-Reality-Vision<br/>(优先 443 / 随机端口)"]
+        AT["AnyTLS (可选)<br/>(单机随机 Padding)"]
+    end
+
+    subgraph Argo["单 Argo 隧道三路径复用"]
+        CF["Cloudflare 边缘 / 优选域名"]
+        AR["nyx-argo-router<br/>(本机路径分流器)"]
+        VM["VMess-WS (全端兼容)"]
+        VL["VLESS-WS"]
+        TR["Trojan-WS"]
+    end
+
+    SB["Sing-box 1.12+ 核心<br/>(local DNS · domain_resolver · BBR+FQ)"]
+
+    Client --> RV & AT --> SB
+    Client --> CF --> AR
+    AR --> VM & VL & TR --> SB
+```
 
 ---
 
 ## 🚀 快速开始
 
-### 1. 交互式一键部署（推荐新手）
+### 1. 交互式一键部署（推荐）
 
-使用 `root` 权限登录 VPS，执行：
-
-```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/zwaxdapkun/Nyx/main/nyx.sh)
-```
-
-> 常规 VPS 与一般跨境线路建议直接按回车选择默认的 **方案 A（VLESS-Reality-Vision + Hysteria2 + Argo 双路径）**。
-
-### 2. 无交互极客一行流（支持自动优选 SNI）
+使用 `root` 权限登录普通 Linux VPS，执行：
 
 ```bash
-AUTO_MODE=1 PROTOCOLS="A" SNI="auto" bash <(curl -fsSL https://raw.githubusercontent.com/zwaxdapkun/Nyx/main/nyx.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/YOUR_GITHUB_USER/Nyx/main/nyx.sh)
 ```
+
+> [!TIP]
+> 常规 VPS 与一般跨境线路建议直接按回车选择默认的 **方案 A（VLESS-Reality-Vision + Argo 三路径：VMess / VLESS / Trojan）**，纯 TCP 高稳且 100% 兼容新老全平台客户端。
+
+### 2. 无交互极客一行流（支持自动优选 SNI 与优先 443）
+
+```bash
+AUTO_MODE=1 PROTOCOLS="A" SNI="auto" PREFER_443=1 bash <(curl -fsSL https://raw.githubusercontent.com/YOUR_GITHUB_USER/Nyx/main/nyx.sh)
+```
+
+> [!WARNING]
+> 为避免配置参数经明文 HTTP 长期暴露在公网，建议优先在 SSH 终端运行 **`nyx qr`** 直接扫码导入单节点；若使用在线订阅导入，导入完毕后请立即执行 **`nyx sub-off`** 关闭订阅端口。
 
 ---
 
-## 📦 可选协议矩阵
+## 📦 预设方案与协议矩阵
 
-| 编号 | 协议名称 | 底层核心 | 传输 / 特性 | 适用场景 |
-| :---: | :--- | :--- | :--- | :--- |
-| **1** | **VLESS-Reality-Vision** | Sing-box | TCP + Vision + Reality | 日常主力直连、免证书、高抗封锁 |
-| **2** | **Hysteria2** | Sing-box | QUIC/UDP + 可选端口跳跃 | 一般线路晚高峰丢包、4K 提速利器 |
-| **3** | **Argo 双路径隧道** | Sing-box + Cloudflared | VLESS-WS + Trojan-WS + ECH + 5 优选域名 | 支持固定 Token 或临时隧道，极端拥堵兜底 |
-| **4** | **TUIC v5** | Sing-box | QUIC + BBR + 0-RTT + Native UDP | 低延迟游戏、实时语音视频 |
-| **5** | **AnyTLS** | Sing-box | TLS + 动态 Padding 策略 | 新一代抗特征检测 TCP 协议 |
-| **6** | **VLESS-Reality-gRPC** | Sing-box | gRPC (`gun`) + Reality | 适配特定多路复用网络环境 |
-| **7** | **Snell v4 双栈** | Snell 官方 | 原生 `::0` 双栈独立输出 v4/v6 | Surge / Clash Verge Rev / Mihomo 专属 |
-| **8** | **Mieru (TCP)** | Mieru 官方 | TCP + 低复用高隐蔽 | 强抗 DPI 深度包检测 |
-| **9** | **Sudoku** | Sudoku 官方 | AEAD + 动态填充 | Mihomo 内核原生适配 |
-| **10** | **Shadowsocks** | Sing-box | `aes-128-gcm` 双栈 | 轻量级备用直连 |
+### 场景化快捷方案
 
----
+| 方案 | 组合定位 | 包含协议 | 推荐人群与特点 |
+| :---: | :--- | :--- | :--- |
+| **A** *(默认)* | **全平台高稳纯 TCP** | `VLESS-Reality-Vision` + `Argo 三路径 (VMess/VLESS/Trojan)` | 零 UDP 波动风险，100% 兼容新老客户端 |
+| **B** | **现代双 TCP 抗特征** | `VLESS-Reality-Vision` + `AnyTLS` + `Argo 三路径` | 增加第二条随机填充 TCP 备线，附带老版兼容订阅 |
+| **C** | **极简直连 + 可选加速** | `VLESS-Reality-Vision` + `AnyTLS` + `Hysteria2` | 适合对 UDP 较友好的线路，Hysteria2 作为可选加速 |
+| **D** | **自定义按需多选** | 10 种协议自由勾选 | 进阶按需组装，绝不安装未勾选组件 |
 
-## 🕵️ 伪装域名 (SNI) 智能优选引擎
+### 协议 × 客户端兼容矩阵
 
-部署向导第 3 步会自动呼出 SNI 优选器，部署后也可随时执行 `nyx sni` 单独调用：
+| 协议组合 | 传输层 | Clash Verge Rev / FlClash | 安卓 Clash Meta (CMFA) | Shadowrocket (iOS) | v2rayN / v2rayNG | 备注 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **VLESS-Reality-Vision** | TCP | ✅ | ✅ | ✅ | ✅ | 日常主力直连，免证书高抗封锁 |
+| **Argo: VMess-WS** | TCP (CDN) | ✅ | ✅ | ✅ | ✅ | **全平台终极兜底**，AEAD (`alterId: 0`) |
+| **Argo: VLESS-WS / Trojan-WS** | TCP (CDN) | ✅ | ✅ | ✅ | ✅ | 与 VMess 共用单隧道，零额外开销 |
+| **AnyTLS** | TCP | ✅ | ⚠️ 需 `v2.11+` | ⚠️ 需 `v2.2.80+` | ⚠️ 需 Sing-box 内核 | 单机动态随机 Padding；旧版 CMFA 请用兼容订阅 |
+| **Hysteria2 / TUIC v5** | QUIC/UDP | ✅ | ✅ | ✅ | ✅ | 可选 UDP 加速，受部分移动网络策略影响 |
+| **Snell v4 / Mieru / Sudoku** | TCP | ✅ (Mihomo) | ⚠️ 部分支持 | ⚠️ 仅 Snell | ❌ | 独立按需进程，面向进阶场景 |
 
-1. **全球高质大站并发体检**：20 线程并发检测 30 个全球科技大站，过滤 Cloudflare 边缘站并强制核验 `X25519`，按本机实时握手延迟排出 Top 8。
-2. **本机同网段 `/24` 隐蔽邻居扫描**：扫描同机房 `/24` 网段开放 443 的邻居站点，提取 DER 证书真实域名并执行完整 Reality 复检，实现同机房低延迟且彻底避开公共靶点。
-3. **自定义域名 4 重深度体检**：输入任意域名即时输出 TLS 1.3 / ALPN `h2` / X25519 / 证书有效性完整体检报告。
-4. **无损热更换**：选定新域名后一键热更新 `singbox.json` 与订阅文件并平滑重启，**不改端口、不换密钥、不影响其他协议**。
+> [!IMPORTANT]
+> 选择 **方案 B** 或自定义勾选 `AnyTLS` / `Mieru` / `Sudoku` 时，Nyx 会并行输出 **`clash.yaml`**（现代全功能版）与 **`clash-legacy.yaml`**（自动过滤新协议与 ECH 字段）。使用旧版安卓 Clash Meta（`v2.8–v2.10`）请直接导入 `clash-legacy.yaml`，避免因不识别新字段导致整份订阅加载失败。
 
 ---
 
 ## 🛠️ 运维命令与管理面板
 
-安装完成后，全局命令 `nyx` 会自动注册至 `/usr/local/bin/nyx`。终端直接输入 `nyx` 即可打开中文交互面板：
+安装完成后，全局命令 `nyx` 自动注册至 `/usr/local/bin/nyx`。终端输入 `nyx` 即可呼出带顶部实时状态概览卡片的暗夜紫分组中文面板：
 
 ```text
-nyx                # 呼出交互式中文运维面板
-nyx info           # 查看所有节点链接与订阅地址
+nyx                # 呼出分组式中文运维面板 (含顶部实时运行状态概览)
+nyx qr             # 生成单节点终端二维码 (纯 Python 零依赖，免明文 HTTP 安全扫码)
+nyx info           # 查看所有单节点链接、现代版与老客户端兼容版订阅地址
 nyx status         # 查看 Systemd 服务状态、已放行端口与端口跳跃规则
-nyx sni            # 启动 SNI 智能优选引擎并一键热更换 Reality 伪装域名
+nyx sni            # 启动 SNI 智能优选引擎并无损热更换 Reality 伪装域名 (双 YAML 联动)
 nyx sub-on [分钟]  # 临时开启订阅服务 (默认 15 分钟后自动关闭)
 nyx sub-off        # 立即关闭订阅服务并撤回订阅端口防火墙规则
 nyx restart        # 重启所有已启用的 Nyx 服务
 nyx update         # 在线更新 Sing-box / Cloudflared 核心至最新官方版
 nyx self-update    # 检查 GitHub 远端版本并安全自更新 Nyx 脚本 (含语法预检)
-nyx outbound       # 一键切换出站优先级 (IPv4优先 / IPv6优先 / 仅IPv4)
+nyx outbound       # 一键切换出站优先级 (IPv4优先 / IPv6优先 / 仅IPv4，含校验回滚)
 nyx version        # 查看 Nyx 脚本版本、配置版本与核心组件版本
 nyx install        # 重新选择协议组合 (默认保留原端口与密钥)
 nyx uninstall      # 彻底卸载并自动回滚所有防火墙与端口跳跃规则
@@ -106,13 +140,16 @@ nyx uninstall      # 彻底卸载并自动回滚所有防火墙与端口跳跃�
 
 ---
 
-## ⚙️ 无交互环境变量一览
+<details>
+<summary>⚙️ 展开查看：无交互环境变量一览</summary>
 
 | 环境变量 | 可选值 / 示例 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
 | `AUTO_MODE` | `1` / `0` | `0` | 设为 `1` 开启全自动无交互部署 |
-| `PROTOCOLS` | `A` / `B` / `C` 或 `"1 2 3"` | `A` | 指定预设方案或自定义协议序号 |
-| `SNI` | `auto` 或 具体域名 | `www.microsoft.com` | 设为 `auto` 自动测速优选本机最快大站 |
+| `PROTOCOLS` | `A` / `B` / `C` 或 `"1 3 5"` | `A` | 指定预设方案或自定义协议序号 |
+| `SNI` | `auto` 或 具体域名 | `www.microsoft.com` | 设为 `auto` 自动并发测速优选本机最快独立大站 |
+| `PREFER_443` | `1` / `0` | `0` | TCP `443` 空闲时是否优先分配给主力直连协议 |
+| `ENABLE_ECH` | `0` / `1` | `0` | 是否在现代版 `clash.yaml` 中为 Argo 节点开启 ECH |
 | `CERT_MODE` | `self` / `acme` | `self` | 自签证书 或 Let's Encrypt 正式证书 |
 | `ACME_DOMAIN` | `node.example.com` | 空 | `CERT_MODE=acme` 时的解析域名 |
 | `ARGO_TOKEN` | Cloudflare Tunnel Token | 空 | 填写后启用固定隧道，留空为临时隧道 |
@@ -121,33 +158,45 @@ nyx uninstall      # 彻底卸载并自动回滚所有防火墙与端口跳跃�
 | `ENABLE_TFO` | `0` / `1` | `0` | 是否启用 TCP Fast Open |
 | `OUTBOUND_STRATEGY` | `prefer_ipv4` / `prefer_ipv6` / `ipv4_only` | `prefer_ipv4` | Sing-box 出站 IP 优先级 |
 | `SUB_TIMEOUT` | `900` / `0` | `900` | 订阅服务自动关闭秒数（`0` 为常驻） |
-| `KEEP_CREDS` | `1` / `0` | `1` | 重跑部署时是否保留历史端口与密钥 |
+| `KEEP_CREDS` | `1` / `0` | `1` | 重跑部署时是否保留历史端口、密钥与随机填充方案 |
 
----
+</details>
 
-## 📂 目录与服务规范
+<details>
+<summary>📂 展开查看：系统目录与 Systemd 服务规范</summary>
 
-* **运行目录**：`/opt/nyx/`（核心二进制、配置文件、证书、`info.txt`）
+* **运行目录**：`/opt/nyx/`（核心二进制、配置文件、证书、`sni_scanner.py`、`qr_term.py`、`info.txt`）
 * **持久配置**：`/etc/nyx/`（`version`、`ports.env`、`creds.env`、`opened_ports.list`、`hy2_hop.conf`）
-* **订阅目录**：`/var/www/nyx/<32位随机Token>/`
+* **订阅目录**：`/var/www/nyx/<32位随机Token>/`（支持 `sub.txt` / `clash.yaml` / `clash-legacy.yaml` / `nodes.txt` / `surge.conf`）
 * **内核调优**：`/etc/sysctl.d/99-nyx-net.conf`
 * **Systemd 服务**：`nyx-singbox` / `nyx-argo-router` / `nyx-cloudflared` / `nyx-snell` / `nyx-sudoku` / `nyx-sub` / `nyx-hy2-hop`
 
+</details>
+
 ---
 
-## 📋 版本迭代记录 (Changelog)
+## 📋 版本迭代记录
+
+### `v1.0.2` (2026-12-22)
+* ✨ **单 Argo 隧道三路径复用**：新增标准 `VMess + WS`（AEAD `alterId: 0`），一条隧道零冗余承载 `VMess / VLESS / Trojan` 三协议；`ECH` 改为可选开关（默认关闭以提升弱网与旧客户端开箱率）。
+* 🛡️ **重构默认方案与双 YAML 兼容订阅体系**：默认方案 A 升级为纯 TCP 高稳组合（Hysteria2 降级为可选加速项）；新增现代新协议内核版本提醒，并同步输出自动剔除 AnyTLS/Mieru/Sudoku/ECH 的 **`clash-legacy.yaml`**，全面兼容旧版安卓 Clash Meta（AnyTLS 同步精简字段，规避移动端断流问题）。
+* 🧬 **默认反指纹与安全交付升级**：新增**单机动态随机 AnyTLS `padding_scheme`**；剔除 SNI 内置库中的高频公共靶点；支持标准 TCP **`443`** 空闲检测与优先分配；内置纯 Python 终端二维码（**`nyx qr`**），免明文 HTTP 订阅即可安全扫码导入。
+* 🎨 **TUI 运维面板与仓库文档视觉升级**：全新暗夜紫终端主题、顶部实时状态概览卡片与三组无右边框菜单；README 新增 Mermaid 架构图、原生 Callout 提示框、协议×客户端兼容矩阵与折叠收纳。
+
+<details>
+<summary>📜 展开查看历史版本记录 (v1.0.0 – v1.0.1)</summary>
 
 ### `v1.0.1` (2026-12-22)
-* 🐛 **适配 Sing-box 1.12.0+ 新版规范**：将已废弃的出站 `domain_strategy` 迁移至官方标准 `dns` (`local`) + `domain_resolver` + `route.default_domain_resolver`，彻底解决新版本核心配置校验报错问题。
+* 🐛 **适配 Sing-box 1.12.0+ 新版规范**：将已废弃的出站 `domain_strategy` 迁移至官方标准 `dns` (`local`) + `domain_resolver` + `route.default_domain_resolver`。
 * 🛡️ **增强出站切换安全性**：`nyx outbound` 同步升级为 `domain_resolver` 写法，并在写入后新增 `sing-box check` 语法预检与失败自动回滚保护。
+* 📝 **文档与交互文案规范化**：统一脚本提示与 README 说明，全面面向普通 Linux VPS 与 NAT VPS 场景。
 
 ### `v1.0.0` (2026-12-21)
 * 🎉 **Nyx 首个正式发布版**：完成模块化架构重构与 `nyx` 全链路命名空间统一。
-* ✨ 新增 4 套场景化协议组合 + 10 协议自由多选部署向导。
-* ✨ 新增自主设计的 Reality SNI 智能优选引擎（大站并发测速、`/24` 同网段邻居扫描、自定义域名 4 重体检、一键热更换）。
-* ✨ 新增语义化版本管理（`nyx version`）与带语法预检的在线自更新机制（`nyx self-update`）。
-* ✨ 新增双证书（自签 / ACME）、双 Argo（固定 Token / 临时隧道）与 Hysteria2 UDP 端口跳跃及开机自恢复。
-* 🔒 加固安全策略：独立凭证隔离、离散端口分配、15 分钟限时订阅与卸载全量防火墙回滚。
+* ✨ 新增 4 套场景化协议组合 + 10 协议自由多选部署向导与自主 SNI 优选引擎。
+* ✨ 新增语义化版本管理（`nyx version`）、安全自更新机制（`nyx self-update`）及全量防火墙无痕回滚。
+
+</details>
 
 ---
 

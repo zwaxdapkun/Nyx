@@ -3,22 +3,20 @@
 #  _   _
 # | \ | |_   ___  __
 # |  \| | | | \ \/ /   Nyx - 模块化按需代理部署与隐蔽运维套件
-# | |\  | |_| |>  <    轻量克制 · 协议自选 · SNI智能优选 · 安全无痕
+# | |\  | |_| |>  <    轻量克制 · 协议自选 · 反指纹加固 · 全端兼容
 # |_| \_|\__, /_/\_\
 #        |___/
 # ==============================================================================
 # 适用环境：普通 Linux VPS / NAT VPS | 常规跨境线路深度优化
 # 核心特性：
-#   1. 协议自由多选（4套快捷方案 + 10协议按需组合），绝不冗余安装
-#   2. 内置自主设计的 Reality 伪装域名 (SNI) 智能优选引擎：
-#      - 全球高质大站并发体检 (TLS1.3 + H2 + X25519 + 证书合规 + 实时延迟)
-#      - 本机同网段 /24 隐蔽邻居扫描 (防撞车、极低延迟、真隐蔽)
-#      - 自定义域名合规深度体检 + 一键无损热更换 Reality SNI
-#   3. 双模式部署：交互式中文向导 + 环境变量无交互一键部署 (支持 SNI=auto)
-#   4. 证书双模式：零配置自签证书 / 自有域名 ACME 正式证书自动续期
-#   5. Argo 双模式：Cloudflare 固定隧道 (Token) / 临时隧道自动切换
-#   6. 运维与版本：语义化版本号 | 在线安全自更新 (语法预检) | Systemd 自启
-#      独立凭证隔离 | 限时自动关闭安全订阅 | 卸载自动回滚防火墙与端口跳跃
+#   1. 纯单核极简按需组装（Sing-box 1.12+），提供 4 套场景方案 + 10 协议自由多选
+#   2. 单 Argo 隧道三路径复用（VMess-WS + VLESS-WS + Trojan-WS），全平台零门槛兜底
+#   3. 双 YAML 兼容订阅体系（clash.yaml 现代版 + clash-legacy.yaml 老客户端专用版）
+#   4. 自主反指纹与 SNI 智能引擎：
+#      - 全球 30 独立大站并发体检 + /24 同网段邻居扫描 + 自定义域名 4 重体检
+#      - 单机动态随机 AnyTLS padding_scheme + 标准 TCP 443 空闲优先分配
+#      - 零依赖纯 Python 终端二维码（免公网明文 HTTP 订阅即可安全扫码导入）
+#   5. 长效运维：语义化版本 | 语法预检自更新 | Systemd 自启 | 100% 无痕防火墙回滚
 # ==============================================================================
 
 set -u
@@ -27,11 +25,11 @@ export PATH=$PATH:/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin
 # ------------------------------------------------------------------------------
 # 版本与仓库元数据（每次迭代升级仅需递增 NYX_VERSION 与 NYX_BUILD_DATE）
 # ------------------------------------------------------------------------------
-NYX_VERSION="1.0.1"
+NYX_VERSION="1.0.2"
 NYX_BUILD_DATE="2026-12-22"
 NYX_CHANNEL="stable"
 # 【上传到你的 GitHub 仓库后，请将下方链接修改为你的仓库 Raw 地址】
-REPO_RAW_URL="https://raw.githubusercontent.com/zwaxdapkun/Nyx/main/nyx.sh"
+REPO_RAW_URL="https://raw.githubusercontent.com/YOUR_GITHUB_USER/Nyx/main/nyx.sh"
 
 # 全局路径规范（100% 统一为 Nyx 命名空间）
 WORK_DIR="/opt/nyx"
@@ -40,17 +38,23 @@ WEB_ROOT="/var/www/nyx"
 BIN_LINK="/usr/local/bin/nyx"
 SYSCTL_CONF="/etc/sysctl.d/99-nyx-net.conf"
 
-GREEN='\033[0;32m'
+# Nyx 暗夜紫克制色板（自动适配 256 色与基础 16 色终端）
+if [[ "${TERM:-}" == *"256color"* ]] || [[ "${COLORTERM:-}" == *"truecolor"* ]]; then
+    BRAND='\033[38;5;141m'
+else
+    BRAND='\033[0;35m'
+fi
 CYAN='\033[0;36m'
+GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 RED='\033[0;31m'
-PURPLE='\033[0;35m'
+DIM='\033[90m'
 BOLD='\033[1m'
 NC='\033[0m'
 
 # ------------------------------------------------------------------------------
 # 环境变量默认值（支持无交互一键部署）
-# 示例：AUTO_MODE=1 PROTOCOLS="A" SNI="auto" bash nyx.sh
+# 示例：AUTO_MODE=1 PROTOCOLS="A" SNI="auto" PREFER_443=1 bash nyx.sh
 # ------------------------------------------------------------------------------
 AUTO_MODE="${AUTO_MODE:-0}"
 VPS_MODE="${VPS_MODE:-}"
@@ -61,6 +65,8 @@ ACME_DOMAIN="${ACME_DOMAIN:-}"
 REALITY_SNI="${SNI:-${REALITY_SNI:-}}"     # 具体域名 或 "auto" 自动优选
 ARGO_TOKEN="${ARGO_TOKEN:-}"
 ARGO_DOMAIN="${ARGO_DOMAIN:-}"
+ENABLE_ECH="${ENABLE_ECH:-}"               # 0 | 1 (默认 0，规避弱网与旧内核兼容问题)
+PREFER_443="${PREFER_443:-}"               # 1 | 0 (TCP 443 空闲时是否优先用于主力直连)
 ENABLE_TFO="${ENABLE_TFO:-}"               # 0 | 1
 HY2_HOP_RANGE="${HY2_HOP_RANGE:-}"         # 例如 32000-32050 或 none
 OUTBOUND_STRATEGY="${OUTBOUND_STRATEGY:-}" # prefer_ipv4 | prefer_ipv6 | ipv4_only
@@ -68,20 +74,20 @@ SUB_TIMEOUT="${SUB_TIMEOUT:-}"             # 900 | 0
 KEEP_CREDS="${KEEP_CREDS:-}"               # 1 | 0
 
 # ------------------------------------------------------------------------------
-# 品牌横幅与基础工具
+# 品牌横幅、分割线与基础工具
 # ------------------------------------------------------------------------------
+print_divider() {
+    echo -e "${DIM}────────────────────────────────────────────────────────────────────────${NC}"
+}
+
 print_banner() {
-    echo -e "${PURPLE}${BOLD}"
-    cat <<'EOF'
-   _   _
-  | \ | |_   ___  __
-  |  \| | | | \ \/ /   Nyx Modular Proxy Suite
-  | |\  | |_| |>  <    Stealth · Modular · Fast
-  |_| \_|\__, /_/\_\
-         |___/
-EOF
-    echo -e "${NC}${CYAN}  Version: v${NYX_VERSION} (${NYX_CHANNEL}) | Build: ${NYX_BUILD_DATE}${NC}"
-    echo -e "${CYAN}========================================================================${NC}"
+    echo -e "${BRAND}${BOLD}   _   _${NC}"
+    echo -e "${BRAND}${BOLD}  | \\ | |_   ___  __${NC}     ${BOLD}Nyx Modular Proxy Suite${NC}"
+    echo -e "${BRAND}${BOLD}  |  \\| | | | \\ \\/ /${NC}     ${CYAN}v${NYX_VERSION} (${NYX_CHANNEL})${NC} ${DIM}· Sing-box 1.12+ · ${NYX_BUILD_DATE}${NC}"
+    echo -e "${BRAND}${BOLD}  | |\\  | |_| |>  < ${NC}     ${DIM}普通 Linux VPS 轻量按需代理与隐蔽运维套件${NC}"
+    echo -e "${BRAND}${BOLD}  |_| \\_|\\__, /_/\\_\\${NC}"
+    echo -e "${BRAND}${BOLD}         |___/${NC}"
+    print_divider
 }
 
 check_root() {
@@ -125,13 +131,13 @@ install_self_cli() {
 show_progress() {
     local pct=$1
     local msg="$2"
-    local width=30
+    local width=28
     local filled=$((pct * width / 100))
     local empty=$((width - filled))
     local bar_filled="" bar_empty=""
-    [ $filled -gt 0 ] && bar_filled=$(printf "%${filled}s" | tr ' ' '=')
-    [ $empty -gt 0 ] && bar_empty=$(printf "%${empty}s" | tr ' ' '.')
-    printf "\r\033[K${CYAN}[${GREEN}${bar_filled}${NC}${bar_empty}${CYAN}] ${YELLOW}%3d%%${NC} - %s" "$pct" "$msg"
+    [ $filled -gt 0 ] && bar_filled=$(printf "%${filled}s" | tr ' ' '━')
+    [ $empty -gt 0 ] && bar_empty=$(printf "%${empty}s" | tr ' ' '─')
+    printf "\r\033[K  ${BRAND}%s${DIM}%s${NC} ${YELLOW}%3d%%${NC} ${DIM}│${NC} %s" "$bar_filled" "$bar_empty" "$pct" "$msg"
 }
 
 install_deps() {
@@ -190,11 +196,22 @@ detect_arch() {
     esac
 }
 
+is_tcp_443_available() {
+    if ! command -v ss >/dev/null 2>&1; then
+        return 0
+    fi
+    local line
+    line=$(ss -tlnp 2>/dev/null | grep -E '(:|\])443[[:space:]]' || true)
+    [ -z "$line" ] && return 0
+    # 若 443 正被本套件的 sing-box 占用，重装时依然视为可用
+    echo "$line" | grep -q "sing-box" && return 0
+    return 1
+}
+
 # ------------------------------------------------------------------------------
 # 语义化版本号比对与在线安全自更新机制
 # ------------------------------------------------------------------------------
 compare_semver() {
-    # 输出: gt (远程更新) | eq (版本一致) | lt (本地更新)
     python3 - "$1" "$2" <<'PYEOF'
 import re, sys
 def parse(v):
@@ -217,7 +234,7 @@ fetch_remote_nyx_version() {
         echo ""
         return 0
     fi
-    curl -fsSL --connect-timeout 6 "$REPO_RAW_URL" 2>/dev/null \
+    curl -fsSL --connect-timeout 6 "${REPO_RAW_URL}?t=$(date +%s)" 2>/dev/null \
         | grep -m 1 '^NYX_VERSION=' \
         | sed -E 's/^NYX_VERSION="([^"]+)".*/\1/' || true
 }
@@ -230,12 +247,12 @@ cmd_version() {
     local cf_ver="未安装"
     [ -x "${WORK_DIR}/cloudflared" ] && cf_ver=$("${WORK_DIR}/cloudflared" --version 2>/dev/null | awk '{print $3}')
 
-    echo -e "${CYAN}=== Nyx 版本与组件信息 ===${NC}"
-    echo -e "  Nyx 脚本版本   : ${GREEN}v${NYX_VERSION}${NC} (${NYX_CHANNEL} | 构建日期: ${NYX_BUILD_DATE})"
-    echo -e "  已部署配置版本 : ${YELLOW}${deployed_ver}${NC}"
-    echo -e "  Sing-box 核心  : ${sb_ver:-未知}"
-    echo -e "  Cloudflared    : ${cf_ver:-未知}"
-    echo -e "  更新源地址     : ${REPO_RAW_URL}"
+    echo -e "${BRAND}╭─ Nyx 版本与组件信息${NC}"
+    echo -e "${DIM}│${NC}  Nyx 脚本版本   : ${GREEN}v${NYX_VERSION}${NC} ${DIM}(${NYX_CHANNEL} | 构建日期: ${NYX_BUILD_DATE})${NC}"
+    echo -e "${DIM}│${NC}  已部署配置版本 : ${YELLOW}${deployed_ver}${NC}"
+    echo -e "${DIM}│${NC}  Sing-box 核心  : ${sb_ver:-未知}"
+    echo -e "${DIM}│${NC}  Cloudflared    : ${cf_ver:-未知}"
+    echo -e "${DIM}│${NC}  更新源地址     : ${DIM}${REPO_RAW_URL}${NC}"
 
     if [[ "$REPO_RAW_URL" != *"YOUR_GITHUB_USER"* ]]; then
         local remote_v
@@ -244,12 +261,13 @@ cmd_version() {
             local cmp
             cmp=$(compare_semver "$NYX_VERSION" "$remote_v" 2>/dev/null || echo "eq")
             if [ "$cmp" = "gt" ]; then
-                echo -e "  远端最新版本   : ${GREEN}v${remote_v} (发现新版本！可执行 nyx self-update 升级)${NC}"
+                echo -e "${DIM}│${NC}  远端最新版本   : ${GREEN}v${remote_v} (发现新版本！可执行 nyx self-update 升级)${NC}"
             else
-                echo -e "  远端最新版本   : ${GREEN}v${remote_v} (已是最新)${NC}"
+                echo -e "${DIM}│${NC}  远端最新版本   : ${GREEN}v${remote_v} (已是最新)${NC}"
             fi
         fi
     fi
+    echo -e "${DIM}╰──────────────────────────────────────────────────────────────────────${NC}"
 }
 
 cmd_self_update() {
@@ -262,7 +280,7 @@ cmd_self_update() {
 
     mkdir -p "$WORK_DIR"
     local tmp_script="${WORK_DIR}/nyx_update.tmp.sh"
-    if ! curl -fsSL --connect-timeout 10 "$REPO_RAW_URL" -o "$tmp_script"; then
+    if ! curl -fsSL --connect-timeout 10 "${REPO_RAW_URL}?t=$(date +%s)" -o "$tmp_script"; then
         echo -e "${RED}下载远端脚本失败，请检查网络连接或仓库地址是否正确。${NC}"
         rm -f "$tmp_script"
         return 1
@@ -329,7 +347,385 @@ get_server_ipv6() {
 }
 
 # ------------------------------------------------------------------------------
-# 自主设计的 Reality 伪装域名 (SNI) 智能优选与合规体检引擎
+# 纯 Python 终端 ASCII 二维码工具（零外部依赖，免公网明文 HTTP 订阅即可扫码）
+# ------------------------------------------------------------------------------
+write_qr_tool() {
+    mkdir -p "$WORK_DIR"
+    cat > "${WORK_DIR}/qr_term.py" <<'EOF'
+#!/usr/bin/env python3
+import sys
+
+VER_L = {
+    1:  (19,  7,  1, 19, 0, 0),
+    2:  (34,  10, 1, 34, 0, 0),
+    3:  (55,  15, 1, 55, 0, 0),
+    4:  (80,  20, 1, 80, 0, 0),
+    5:  (108, 26, 1, 108, 0, 0),
+    6:  (136, 18, 2, 68, 0, 0),
+    7:  (156, 20, 2, 78, 0, 0),
+    8:  (194, 24, 2, 97, 0, 0),
+    9:  (232, 30, 2, 116, 0, 0),
+    10: (274, 18, 2, 68, 2, 69),
+    11: (324, 20, 4, 81, 0, 0),
+    12: (370, 24, 2, 92, 2, 93),
+    13: (428, 26, 4, 107, 0, 0),
+    14: (461, 30, 3, 115, 1, 116),
+    15: (523, 22, 5, 87, 1, 88),
+}
+
+ALIGN_POS = {
+    1: [], 2: [6, 18], 3: [6, 22], 4: [6, 26], 5: [6, 30], 6: [6, 34],
+    7: [6, 22, 38], 8: [6, 24, 42], 9: [6, 26, 46], 10: [6, 28, 50],
+    11: [6, 30, 54], 12: [6, 32, 58], 13: [6, 34, 62],
+    14: [6, 26, 46, 66], 15: [6, 26, 48, 70],
+}
+
+GF_EXP = [0] * 512
+GF_LOG = [0] * 256
+_x = 1
+for _i in range(255):
+    GF_EXP[_i] = _x
+    GF_LOG[_x] = _i
+    _x <<= 1
+    if _x & 0x100:
+        _x ^= 0x11D
+for _i in range(255, 512):
+    GF_EXP[_i] = GF_EXP[_i - 255]
+
+def gf_mul(a, b):
+    return 0 if (a == 0 or b == 0) else GF_EXP[GF_LOG[a] + GF_LOG[b]]
+
+def rs_gen_poly(nsym):
+    g = [1]
+    for i in range(nsym):
+        ng = [0] * (len(g) + 1)
+        a = GF_EXP[i]
+        for j, c in enumerate(g):
+            ng[j] ^= c
+            ng[j + 1] ^= gf_mul(c, a)
+        g = ng
+    return g
+
+def rs_encode(data, nsym):
+    gen = rs_gen_poly(nsym)
+    res = list(data) + [0] * nsym
+    for i in range(len(data)):
+        coef = res[i]
+        if coef != 0:
+            for j in range(1, len(gen)):
+                res[i + j] ^= gf_mul(gen[j], coef)
+    return res[len(data):]
+
+def bch_format_bits(ec_bits, mask):
+    d = (ec_bits << 3) | mask
+    r = d << 10
+    for i in range(14, 9, -1):
+        if (r >> i) & 1:
+            r ^= 0x537 << (i - 10)
+    return ((d << 10) | r) ^ 0x5412
+
+def bch_version_bits(ver):
+    r = ver << 12
+    for i in range(17, 11, -1):
+        if (r >> i) & 1:
+            r ^= 0x1F25 << (i - 12)
+    return (ver << 12) | r
+
+def make_qr_matrix(text):
+    raw = text.encode("utf-8")
+    n = len(raw)
+    ver = None
+    for v in range(1, 16):
+        cap = VER_L[v][0]
+        header_bits = 4 + (8 if v <= 9 else 16)
+        if header_bits + n * 8 <= cap * 8:
+            ver = v
+            break
+    if ver is None:
+        raise ValueError("链接过长，超出终端二维码容量上限")
+
+    total_dc, ec_len, g1_blk, g1_dc, g2_blk, g2_dc = VER_L[ver]
+    bits = []
+    def push(val, cnt):
+        for i in range(cnt - 1, -1, -1):
+            bits.append((val >> i) & 1)
+
+    push(0b0100, 4)
+    push(n, 8 if ver <= 9 else 16)
+    for b in raw:
+        push(b, 8)
+    term = min(4, total_dc * 8 - len(bits))
+    push(0, term)
+    while len(bits) % 8 != 0:
+        bits.append(0)
+    codewords = []
+    for i in range(0, len(bits), 8):
+        v_byte = 0
+        for b in bits[i:i + 8]:
+            v_byte = (v_byte << 1) | b
+        codewords.append(v_byte)
+    pad_bytes = [0xEC, 0x11]
+    pi = 0
+    while len(codewords) < total_dc:
+        codewords.append(pad_bytes[pi])
+        pi ^= 1
+
+    blocks, ec_blocks = [], []
+    pos = 0
+    for _ in range(g1_blk):
+        blk = codewords[pos:pos + g1_dc]
+        pos += g1_dc
+        blocks.append(blk)
+        ec_blocks.append(rs_encode(blk, ec_len))
+    for _ in range(g2_blk):
+        blk = codewords[pos:pos + g2_dc]
+        pos += g2_dc
+        blocks.append(blk)
+        ec_blocks.append(rs_encode(blk, ec_len))
+
+    interleaved = []
+    max_dc = max(len(b) for b in blocks)
+    for i in range(max_dc):
+        for b in blocks:
+            if i < len(b):
+                interleaved.append(b[i])
+    for i in range(ec_len):
+        for eb in ec_blocks:
+            interleaved.append(eb[i])
+
+    size = ver * 4 + 17
+    mat = [[0] * size for _ in range(size)]
+    func = [[False] * size for _ in range(size)]
+
+    def set_func(r, c, val):
+        mat[r][c] = 1 if val else 0
+        func[r][c] = True
+
+    def draw_finder(r0, c0):
+        for dr in range(-1, 8):
+            for dc in range(-1, 8):
+                r, c = r0 + dr, c0 + dc
+                if 0 <= r < size and 0 <= c < size:
+                    in_outer = 0 <= dr <= 6 and 0 <= dc <= 6
+                    on_border = dr in (0, 6) or dc in (0, 6)
+                    in_center = 2 <= dr <= 4 and 2 <= dc <= 4
+                    set_func(r, c, in_outer and (on_border or in_center))
+
+    draw_finder(0, 0)
+    draw_finder(0, size - 7)
+    draw_finder(size - 7, 0)
+
+    for i in range(8, size - 8):
+        set_func(6, i, i % 2 == 0)
+        set_func(i, 6, i % 2 == 0)
+
+    apos = ALIGN_POS[ver]
+    for r0 in apos:
+        for c0 in apos:
+            if (r0 == apos[0] and c0 == apos[0]) or (r0 == apos[0] and c0 == apos[-1]) or (r0 == apos[-1] and c0 == apos[0]):
+                continue
+            for dr in range(-2, 3):
+                for dc in range(-2, 3):
+                    d = max(abs(dr), abs(dc))
+                    set_func(r0 + dr, c0 + dc, d != 1)
+
+    for i in range(9):
+        if i != 6:
+            func[8][i] = True
+            func[i][8] = True
+    for i in range(8):
+        func[8][size - 1 - i] = True
+        func[size - 1 - i][8] = True
+    set_func(size - 8, 8, 1)
+
+    if ver >= 7:
+        vbits = bch_version_bits(ver)
+        for i in range(18):
+            bit = (vbits >> i) & 1
+            r = i // 3
+            c = size - 11 + (i % 3)
+            set_func(r, c, bit)
+            set_func(c, r, bit)
+
+    data_bits = []
+    for cw in interleaved:
+        for i in range(7, -1, -1):
+            data_bits.append((cw >> i) & 1)
+
+    bit_idx = 0
+    up = True
+    col = size - 1
+    while col > 0:
+        if col == 6:
+            col -= 1
+        rows = range(size - 1, -1, -1) if up else range(size)
+        for row in rows:
+            for dc in (0, -1):
+                c = col + dc
+                if not func[row][c]:
+                    mat[row][c] = data_bits[bit_idx] if bit_idx < len(data_bits) else 0
+                    bit_idx += 1
+        col -= 2
+        up = not up
+
+    def mask_cond(m, r, c):
+        if m == 0: return (r + c) % 2 == 0
+        if m == 1: return r % 2 == 0
+        if m == 2: return c % 3 == 0
+        if m == 3: return (r + c) % 3 == 0
+        if m == 4: return ((r // 2) + (c // 3)) % 2 == 0
+        if m == 5: return ((r * c) % 2) + ((r * c) % 3) == 0
+        if m == 6: return (((r * c) % 2) + ((r * c) % 3)) % 2 == 0
+        return (((r + c) % 2) + ((r * c) % 3)) % 2 == 0
+
+    def apply_format(grid, m):
+        fb = bch_format_bits(0b01, m)
+        for i in range(6):
+            grid[8][i] = (fb >> (14 - i)) & 1
+        grid[8][7] = (fb >> 8) & 1
+        grid[8][8] = (fb >> 7) & 1
+        grid[7][8] = (fb >> 6) & 1
+        for i in range(6):
+            grid[5 - i][8] = (fb >> (5 - i)) & 1
+        for i in range(8):
+            grid[8][size - 1 - i] = (fb >> i) & 1
+        for i in range(7):
+            grid[size - 1 - i][8] = (fb >> (14 - i)) & 1
+
+    def penalty(grid):
+        score = 0
+        for r in range(size):
+            run = 1
+            for c in range(1, size):
+                if grid[r][c] == grid[r][c - 1]:
+                    run += 1
+                else:
+                    if run >= 5: score += run - 2
+                    run = 1
+            if run >= 5: score += run - 2
+        for c in range(size):
+            run = 1
+            for r in range(1, size):
+                if grid[r][c] == grid[r - 1][c]:
+                    run += 1
+                else:
+                    if run >= 5: score += run - 2
+                    run = 1
+            if run >= 5: score += run - 2
+        for r in range(size - 1):
+            for c in range(size - 1):
+                v = grid[r][c]
+                if v == grid[r][c + 1] == grid[r + 1][c] == grid[r + 1][c + 1]:
+                    score += 3
+        p1 = [1, 0, 1, 1, 1, 0, 1, 0, 0, 0, 0]
+        p2 = [0, 0, 0, 0, 1, 0, 1, 1, 1, 0, 1]
+        for r in range(size):
+            row = grid[r]
+            for c in range(size - 10):
+                seg = row[c:c + 11]
+                if seg == p1 or seg == p2:
+                    score += 40
+        for c in range(size):
+            col_arr = [grid[r][c] for r in range(size)]
+            for r in range(size - 10):
+                seg = col_arr[r:r + 11]
+                if seg == p1 or seg == p2:
+                    score += 40
+        dark = sum(sum(row) for row in grid)
+        ratio = abs(dark * 100 // (size * size) - 50) // 5
+        score += ratio * 10
+        return score
+
+    best_grid = None
+    best_score = 10**9
+    for m in range(8):
+        g = [row[:] for row in mat]
+        for r in range(size):
+            for c in range(size):
+                if not func[r][c] and mask_cond(m, r, c):
+                    g[r][c] ^= 1
+        apply_format(g, m)
+        sc = penalty(g)
+        if sc < best_score:
+            best_score = sc
+            best_grid = g
+    return best_grid
+
+def render_terminal(grid, border=2):
+    size = len(grid)
+    full_w = size + border * 2
+    padded = [[0] * full_w for _ in range(border)]
+    for row in grid:
+        padded.append([0] * border + row + [0] * border)
+    for _ in range(border):
+        padded.append([0] * full_w)
+    if len(padded) % 2 == 1:
+        padded.append([0] * full_w)
+
+    lines = []
+    for r in range(0, len(padded), 2):
+        chars = []
+        for t, b in zip(padded[r], padded[r + 1]):
+            if t == 1 and b == 1: chars.append("█")
+            elif t == 1 and b == 0: chars.append("▀")
+            elif t == 0 and b == 1: chars.append("▄")
+            else: chars.append(" ")
+        lines.append("  \033[47;30m" + "".join(chars) + "\033[0m")
+    return "\n".join(lines)
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2:
+        sys.exit(1)
+    print(render_terminal(make_qr_matrix(sys.argv[1])))
+EOF
+    chmod +x "${WORK_DIR}/qr_term.py"
+}
+
+cmd_qr() {
+    if [ ! -s "${WORK_DIR}/nodes.txt" ]; then
+        echo -e "${RED}暂无可用节点链接，请先运行 nyx install 完成部署。${NC}"
+        return 1
+    fi
+    [ ! -x "${WORK_DIR}/qr_term.py" ] && write_qr_tool
+
+    local idx=0
+    local lines=()
+    echo -e "${BRAND}╭─ 终端安全扫码导入 (无需开启公网 HTTP 订阅)${NC}"
+    while IFS= read -r line; do
+        [ -z "$line" ] && continue
+        idx=$((idx + 1))
+        lines+=("$line")
+        local proto="${line%%://*}"
+        local label=""
+        if [[ "$proto" == "vmess" ]]; then
+            label=$(python3 -c 'import base64,json,sys; d=json.loads(base64.b64decode(sys.argv[1]).decode()); print(d.get("ps","vmess"))' "${line#vmess://}" 2>/dev/null || echo "vmess")
+        elif [[ "$line" == *"#"* ]]; then
+            label="${line##*#}"
+        else
+            label="$proto"
+        fi
+        printf "${DIM}│${NC}  ${YELLOW}%2d.${NC} ${CYAN}%-10s${NC} %s\n" "$idx" "[$proto]" "$label"
+    done < "${WORK_DIR}/nodes.txt"
+    echo -e "${DIM}╰──────────────────────────────────────────────────────────────────────${NC}"
+
+    [ $idx -eq 0 ] && return 1
+    local pick=""
+    prompt_read "请输入要生成二维码的节点编号 [1-${idx}] (默认 1，输入 0 返回): " pick
+    pick="${pick:-1}"
+    [ "$pick" = "0" ] && return 0
+    if [[ "$pick" =~ ^[0-9]+$ ]] && [ "$pick" -ge 1 ] && [ "$pick" -le "$idx" ]; then
+        local target_uri="${lines[$((pick - 1))]}"
+        echo ""
+        python3 "${WORK_DIR}/qr_term.py" "$target_uri"
+        echo -e "\n${DIM}URI:${NC} ${target_uri}"
+        echo -e "${GREEN}提示：使用 Shadowrocket / v2rayNG / Karing / FlClash 直接扫描上方二维码即可导入。${NC}"
+    else
+        echo -e "${RED}编号无效。${NC}"
+    fi
+}
+
+# ------------------------------------------------------------------------------
+# 自主设计的 Reality 伪装域名 (SNI) 智能优选与合规体检引擎（已剔除高频公共靶点）
 # ------------------------------------------------------------------------------
 write_sni_scanner() {
     mkdir -p "$WORK_DIR"
@@ -376,7 +772,7 @@ CURATED_DOMAINS = [
     "www.yahoo.com",
     "www.ebay.com",
     "www.booking.com",
-    "www.bing.com",
+    "www.ibm.com",
 ]
 
 CF_SIGNATURES = ("cloudflare", "sni.cloudflaressl.com")
@@ -539,7 +935,7 @@ def probe_subnet_ip(ip_str, timeout=1.3):
         return None
 
 def run_curated(top_n, out_json):
-    print("\033[0;36m正在并发检测 30 个全球优质大站 (TLS1.3 + H2 + 实时握手延迟)...\033[0m", flush=True)
+    print("\033[0;36m正在并发检测 30 个全球优质独立大站 (TLS1.3 + H2 + 实时握手延迟)...\033[0m", flush=True)
     raw_hits = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=20) as ex:
         futs = [ex.submit(probe_domain, d, 2.5, False) for d in CURATED_DOMAINS]
@@ -684,9 +1080,9 @@ run_sni_selector() {
 
     while true; do
         echo -e "\n${CYAN}--- Nyx Reality 伪装域名 (SNI) 智能优选 ---${NC}"
-        echo -e "  ${GREEN}1.${NC} 全球高质大站并发体检优选 ${GREEN}(推荐，3秒测出本机最低延迟 TLS1.3+H2+X25519 站点)${NC}"
-        echo -e "  ${YELLOW}2.${NC} 本机同网段 /24 隐蔽邻居扫描 ${CYAN}(高阶隐蔽，搜寻同机房独享域名，防撞车)${NC}"
-        echo -e "  ${YELLOW}3.${NC} 手动输入自定义域名 (自动执行 4 重合规体检)"
+        echo -e "  ${GREEN}1.${NC} 全球高质独立大站并发体检优选 ${DIM}(推荐，3秒测出最低延迟 TLS1.3+H2+X25519 站点)${NC}"
+        echo -e "  ${YELLOW}2.${NC} 本机同网段 /24 隐蔽邻居扫描 ${DIM}(高阶隐蔽，搜寻同机房冷门域名，防撞车)${NC}"
+        echo -e "  ${YELLOW}3.${NC} 手动输入自定义域名 ${DIM}(自动执行 4 重合规体检)${NC}"
         echo -e "  ${YELLOW}4.${NC} 直接使用默认域名 (${default_sni})"
         local sni_mode=""
         prompt_read "请选择 SNI 获取方式 [1-4] (默认 1): " sni_mode
@@ -707,7 +1103,7 @@ run_sni_selector() {
                 ;;
             3)
                 local custom_dom=""
-                prompt_read "请输入要检测的域名 (如 www.apple.com): " custom_dom
+                prompt_read "请输入要检测的域名 (如 swdist.apple.com): " custom_dom
                 custom_dom=$(echo "$custom_dom" | tr -d ' \r\n')
                 [ -z "$custom_dom" ] && continue
                 rm -f "$res_json"
@@ -815,18 +1211,20 @@ if os.path.isfile(nodes_path):
     with open(nodes_path, "w", encoding="utf-8") as f:
         f.writelines(new_lines)
 
-clash_path = os.path.join(work_dir, "clash.yaml")
-if os.path.isfile(clash_path):
-    with open(clash_path, "r", encoding="utf-8") as f:
-        content = f.read()
-    blocks = re.split(r"(?=\n  - name: )", content)
-    updated = []
-    for blk in blocks:
-        if "reality-opts:" in blk:
-            blk = re.sub(r"(?m)^(\s*servername:\s*).*$", rf"\1{new_sni}", blk)
-        updated.append(blk)
-    with open(clash_path, "w", encoding="utf-8") as f:
-        f.write("".join(updated))
+# 双 YAML 全链路同步热更新 (clash.yaml + clash-legacy.yaml)
+for yname in ("clash.yaml", "clash-legacy.yaml"):
+    ypath = os.path.join(work_dir, yname)
+    if os.path.isfile(ypath):
+        with open(ypath, "r", encoding="utf-8") as f:
+            content = f.read()
+        blocks = re.split(r"(?=\n  - name: )", content)
+        updated = []
+        for blk in blocks:
+            if "reality-opts:" in blk:
+                blk = re.sub(r"(?m)^(\s*servername:\s*).*$", rf"\1{new_sni}", blk)
+            updated.append(blk)
+        with open(ypath, "w", encoding="utf-8") as f:
+            f.write("".join(updated))
 
 info_path = os.path.join(work_dir, "info.txt")
 if os.path.isfile(info_path):
@@ -853,12 +1251,14 @@ PYEOF
     local sub_token
     sub_token=$(grep "^SUB_TOKEN=" "${CONF_DIR}/creds.env" 2>/dev/null | tail -n 1 | cut -d= -f2)
     if [ -n "$sub_token" ] && [ -d "${WEB_ROOT}/${sub_token}" ]; then
-        cp -f "${WORK_DIR}/nodes.txt" "${WORK_DIR}/sub.txt" "${WORK_DIR}/clash.yaml" "${WEB_ROOT}/${sub_token}/" 2>/dev/null || true
+        for fname in nodes.txt sub.txt clash.yaml clash-legacy.yaml surge.conf; do
+            [ -f "${WORK_DIR}/${fname}" ] && cp -f "${WORK_DIR}/${fname}" "${WEB_ROOT}/${sub_token}/" 2>/dev/null || true
+        done
     fi
 
     has_systemd && systemctl restart nyx-singbox.service >/dev/null 2>&1 || true
-    echo -e "${GREEN}✔ Reality 伪装域名已热更换为 [${new_sni}]，Sing-box 已平滑重启，订阅文件已同步！${NC}"
-    echo -e "${YELLOW}提示：如需设备同步，请执行 nyx sub-on 开启订阅端口后在客户端点击“更新订阅”。${NC}"
+    echo -e "${GREEN}✔ Reality 伪装域名已热更换为 [${new_sni}]，Sing-box 已平滑重启，双 YAML 订阅均已同步！${NC}"
+    echo -e "${DIM}提示：可通过 nyx qr 扫码更新单节点，或执行 nyx sub-on 临时开启订阅刷新。${NC}"
 }
 
 cmd_sni_tool() {
@@ -1093,6 +1493,17 @@ is_port_in_use() {
     return 1
 }
 
+save_port_env() {
+    local key="$1"
+    local val="$2"
+    mkdir -p "$CONF_DIR"
+    local env_file="${CONF_DIR}/ports.env"
+    touch "$env_file"
+    grep -v "^${key}=" "$env_file" > "${env_file}.tmp" 2>/dev/null || true
+    echo "${key}=${val}" >> "${env_file}.tmp"
+    mv -f "${env_file}.tmp" "$env_file"
+}
+
 alloc_port() {
     local key="$1"
     local min_p="${2:-15000}"
@@ -1118,15 +1529,15 @@ alloc_port() {
         p=$(python3 -c "import random; print(random.randint(${min_p}, ${max_p}))" 2>/dev/null || echo $(( (RANDOM % (max_p - min_p)) + min_p )))
         if ! is_port_in_use "$p"; then
             USED_PORTS_IN_RUN="${USED_PORTS_IN_RUN} ${p}"
-            grep -v "^${key}=" "$env_file" > "${env_file}.tmp" 2>/dev/null || true
-            echo "${key}=${p}" >> "${env_file}.tmp"
-            mv -f "${env_file}.tmp" "$env_file"
+            save_port_env "$key" "$p"
             echo "$p"
             return 0
         fi
         tries=$((tries+1))
     done
-    echo "$((min_p + tries))"
+    local fallback_p=$((min_p + tries))
+    save_port_env "$key" "$fallback_p"
+    echo "$fallback_p"
 }
 
 load_or_gen_cred() {
@@ -1153,6 +1564,40 @@ load_or_gen_cred() {
     mv -f "${cred_file}.tmp" "$cred_file"
     chmod 600 "$cred_file"
     echo "$new_val"
+}
+
+gen_random_anytls_padding() {
+    python3 - <<'PYEOF'
+import json, random
+stop_n = random.randint(7, 9)
+p0_a = random.randint(20, 45)
+p0_b = random.randint(p0_a, p0_a + 35)
+p1_a = random.randint(80, 160)
+p1_b = random.randint(260, 480)
+segs = [f"{random.randint(320,440)}-{random.randint(480,650)}"]
+for _ in range(random.randint(3, 5)):
+    segs.append("c")
+    lo = random.randint(420, 620)
+    hi = random.randint(850, 1200)
+    segs.append(f"{lo}-{hi}")
+p3_a = random.randint(8, 18)
+p3_b = random.randint(p3_a, p3_a + 16)
+p3_c = random.randint(450, 620)
+p3_d = random.randint(850, 1180)
+
+scheme = [
+    f"stop={stop_n}",
+    f"0={p0_a}-{p0_b}",
+    f"1={p1_a}-{p1_b}",
+    "2=" + ",".join(segs),
+    f"3={p3_a}-{p3_b},{p3_c}-{p3_d}",
+]
+for idx in range(4, stop_n):
+    lo = random.randint(420, 620)
+    hi = random.randint(850, 1200)
+    scheme.append(f"{idx}={lo}-{hi}")
+print(json.dumps(scheme, separators=(",", ":")))
+PYEOF
 }
 
 get_or_create_sub_token() {
@@ -1266,7 +1711,7 @@ stop_all_services() {
 }
 
 # ------------------------------------------------------------------------------
-# 安全订阅服务 (禁止目录遍历 + 仅允许精确Token路径 + 限时自动关闭)
+# 安全订阅服务 (禁止目录遍历 + 精确Token路径白名单 + 双 YAML + 限时自动关闭)
 # ------------------------------------------------------------------------------
 write_sub_server_script() {
     cat > "${WORK_DIR}/sub_server.py" <<'EOF'
@@ -1292,6 +1737,7 @@ def make_handler(root_dir, token):
     allowed = {
         f"/{token}/sub.txt": ("sub.txt", "text/plain; charset=utf-8"),
         f"/{token}/clash.yaml": ("clash.yaml", "text/yaml; charset=utf-8"),
+        f"/{token}/clash-legacy.yaml": ("clash-legacy.yaml", "text/yaml; charset=utf-8"),
         f"/{token}/surge.conf": ("surge.conf", "text/plain; charset=utf-8"),
         f"/{token}/nodes.txt": ("nodes.txt", "text/plain; charset=utf-8"),
     }
@@ -1397,16 +1843,16 @@ stop_sub_server() {
 # 运维子命令实现
 # ------------------------------------------------------------------------------
 cmd_status() {
-    echo -e "${CYAN}=== Nyx v${NYX_VERSION} 运行状态 ===${NC}"
+    echo -e "${BRAND}╭─ Nyx v${NYX_VERSION} 运行状态${NC}"
     if has_systemd; then
         for u in nyx-singbox nyx-argo-router nyx-cloudflared nyx-snell nyx-sudoku nyx-sub nyx-hy2-hop mita; do
             if systemctl list-unit-files 2>/dev/null | grep -q "^${u}\.service"; then
                 local st
                 st=$(systemctl is-active "${u}.service" 2>/dev/null || echo "inactive")
                 if [ "$st" = "active" ]; then
-                    echo -e "  ${GREEN}●${NC} ${u}.service : ${GREEN}${st}${NC}"
+                    echo -e "${DIM}│${NC}  ${GREEN}●${NC} ${u}.service : ${GREEN}${st}${NC}"
                 else
-                    echo -e "  ${RED}●${NC} ${u}.service : ${RED}${st}${NC}"
+                    echo -e "${DIM}│${NC}  ${RED}●${NC} ${u}.service : ${RED}${st}${NC}"
                 fi
             fi
         done
@@ -1415,16 +1861,17 @@ cmd_status() {
         local spid
         spid=$(cat "${WORK_DIR}/nyx-sub.pid" 2>/dev/null)
         if [[ "$spid" =~ ^[0-9]+$ ]] && kill -0 "$spid" 2>/dev/null; then
-            echo -e "  ${YELLOW}●${NC} 临时订阅服务 (PID:${spid}) : ${GREEN}运行中 (限时自动关闭)${NC}"
+            echo -e "${DIM}│${NC}  ${YELLOW}▲${NC} 临时订阅服务 (PID:${spid}) : ${GREEN}运行中 (限时自动关闭)${NC}"
         fi
     fi
     if [ -f "${CONF_DIR}/opened_ports.list" ]; then
-        echo -e "\n${CYAN}已放行端口:${NC} $(tr '\n' ' ' < "${CONF_DIR}/opened_ports.list")"
+        echo -e "${DIM}│${NC}  ${CYAN}已放行端口:${NC} $(tr '\n' ' ' < "${CONF_DIR}/opened_ports.list")"
     fi
     if [ -f "${CONF_DIR}/hy2_hop.conf" ]; then
         IFS=':' read -r sp ep tp < "${CONF_DIR}/hy2_hop.conf"
-        echo -e "${CYAN}Hy2 端口跳跃:${NC} UDP ${sp}-${ep} -> ${tp}"
+        echo -e "${DIM}│${NC}  ${CYAN}Hy2 端口跳跃:${NC} UDP ${sp}-${ep} -> ${tp}"
     fi
+    echo -e "${DIM}╰──────────────────────────────────────────────────────────────────────${NC}"
 }
 
 cmd_sub_on() {
@@ -1438,13 +1885,14 @@ cmd_sub_on() {
     sub_token=$(grep "^SUB_TOKEN=" "${CONF_DIR}/creds.env" | tail -n 1 | cut -d= -f2)
     timeout_sec=$((mins * 60))
     start_sub_server "$sub_port" "$sub_token" "$timeout_sec"
-    echo -e "${GREEN}订阅服务已开启！端口: ${sub_port}，将在 ${mins} 分钟后自动关闭。${NC}"
+    echo -e "${GREEN}✔ 订阅服务已开启！端口: ${sub_port}，将在 ${mins} 分钟后自动关闭。${NC}"
     grep -E "^http://|^clash://|^sub://" "${WORK_DIR}/info.txt" 2>/dev/null || true
+    echo -e "${DIM}安全建议：导入完毕后请立即执行 nyx sub-off 关闭订阅端口。${NC}"
 }
 
 cmd_sub_off() {
     stop_sub_server
-    echo -e "${GREEN}订阅服务已立即停止，且已关闭订阅端口的防火墙放行规则。${NC}"
+    echo -e "${GREEN}✔ 订阅服务已立即停止，且已撤回订阅端口的防火墙放行规则。${NC}"
 }
 
 cmd_restart() {
@@ -1492,10 +1940,11 @@ cmd_switch_outbound() {
         echo -e "${RED}未检测到 Sing-box 配置文件。${NC}"
         return 1
     fi
-    echo -e "${CYAN}=== 切换 Sing-box 出站 IP 优先级 ===${NC}"
-    echo -e "  1. prefer_ipv4 (IPv4 优先，常规推荐)"
-    echo -e "  2. prefer_ipv6 (IPv6 优先，部分机器可改善 Google/流媒体风控)"
-    echo -e "  3. ipv4_only   (强制仅走 IPv4 出站)"
+    echo -e "${BRAND}╭─ 切换 Sing-box 出站 IP 优先级${NC}"
+    echo -e "${DIM}│${NC}  ${YELLOW}1.${NC} prefer_ipv4 ${DIM}(IPv4 优先，常规推荐)${NC}"
+    echo -e "${DIM}│${NC}  ${YELLOW}2.${NC} prefer_ipv6 ${DIM}(IPv6 优先，部分机器可改善流媒体风控)${NC}"
+    echo -e "${DIM}│${NC}  ${YELLOW}3.${NC} ipv4_only   ${DIM}(强制仅走 IPv4 出站)${NC}"
+    echo -e "${DIM}╰──────────────────────────────────────────────────────────────────────${NC}"
     local ch=""
     prompt_read "请选择 [1-3]: " ch
     local strat="prefer_ipv4"
@@ -1529,7 +1978,7 @@ PYEOF
     fi
     rm -f "${WORK_DIR}/singbox.json.bak"
     cmd_restart
-    echo -e "${GREEN}出站优先级已切换为: ${strat}${NC}"
+    echo -e "${GREEN}✔ 出站优先级已切换为: ${strat}${NC}"
 }
 
 cmd_uninstall() {
@@ -1544,25 +1993,31 @@ cmd_uninstall() {
 
     rm -rf "$WORK_DIR" "$CONF_DIR" "$WEB_ROOT" "$SYSCTL_CONF" /etc/mita /var/run/mita /var/cache/mita "$BIN_LINK"
     sysctl --system >/dev/null 2>&1 || true
-    echo -e "${GREEN}卸载完成！所有 Nyx 代理服务、端口跳跃、防火墙规则、内核调优与配置文件已无痕清理。${NC}"
+    echo -e "${GREEN}✔ 卸载完成！所有 Nyx 代理服务、端口跳跃、防火墙规则、内核调优与配置文件已无痕清理。${NC}"
     exit 0
 }
 
 # ------------------------------------------------------------------------------
-# 协议解析函数（支持方案 A/B/C 或数字编号 "1 2 3"）
+# 协议解析函数（支持方案 A/B/C 或数字编号 "1 3 5"）
 # ------------------------------------------------------------------------------
 P_REALITY_VISION=0; P_HY2=0; P_ARGO=0; P_TUIC=0; P_ANYTLS=0
 P_REALITY_GRPC=0; P_SNELL=0; P_MIERU=0; P_SUDOKU=0; P_SS=0
 
+reset_protocol_flags() {
+    P_REALITY_VISION=0; P_HY2=0; P_ARGO=0; P_TUIC=0; P_ANYTLS=0
+    P_REALITY_GRPC=0; P_SNELL=0; P_MIERU=0; P_SUDOKU=0; P_SS=0
+}
+
 apply_protocol_selection() {
+    reset_protocol_flags
     local sel="$1"
     local upper
     upper=$(echo "$sel" | tr '[:lower:]' '[:upper:]' | tr ',' ' ')
     local cnt=0
     case "$upper" in
-        A) P_REALITY_VISION=1; P_HY2=1; P_ARGO=1; cnt=3 ;;
-        B) P_REALITY_VISION=1; P_HY2=1; P_TUIC=1; cnt=3 ;;
-        C) P_REALITY_VISION=1; P_ANYTLS=1; P_HY2=1; P_MIERU=1; P_ARGO=1; cnt=5 ;;
+        A) P_REALITY_VISION=1; P_ARGO=1; cnt=2 ;;
+        B) P_REALITY_VISION=1; P_ANYTLS=1; P_ARGO=1; cnt=3 ;;
+        C) P_REALITY_VISION=1; P_ANYTLS=1; P_HY2=1; cnt=3 ;;
         *)
             for c in $upper; do
                 case "$c" in
@@ -1583,6 +2038,16 @@ apply_protocol_selection() {
     return $([ $cnt -gt 0 ] && echo 0 || echo 1)
 }
 
+warn_modern_protocols() {
+    if [ $((P_ANYTLS + P_MIERU + P_SUDOKU)) -gt 0 ]; then
+        echo -e "\n${YELLOW}▲ 客户端版本兼容提示：${NC}"
+        echo -e "  ${DIM}你已选择现代新协议 (AnyTLS / Mieru / Sudoku)，需要客户端内核支持：${NC}"
+        echo -e "  ${CYAN}· 安卓 Clash Meta (CMFA) v2.11+ (内置 Mihomo 1.19+)${NC}"
+        echo -e "  ${CYAN}· Clash Verge Rev / FlClash / Shadowrocket v2.2.80+ / v2rayN (Sing-box 1.12+)${NC}"
+        echo -e "  ${GREEN}✔ Nyx 将同步输出剔除新协议的 clash-legacy.yaml，供旧版安卓 Clash Meta 零报错导入。${NC}"
+    fi
+}
+
 # ------------------------------------------------------------------------------
 # 交互式部署向导（支持 AUTO_MODE=1 全自动无交互，支持 SNI="auto" 自动优选）
 # ------------------------------------------------------------------------------
@@ -1590,7 +2055,7 @@ interactive_wizard() {
     if [ "$AUTO_MODE" = "1" ] || [ -n "$PROTOCOLS" ]; then
         VPS_MODE="${VPS_MODE:-1}"
         PROTOCOLS="${PROTOCOLS:-A}"
-        apply_protocol_selection "$PROTOCOLS" || { P_REALITY_VISION=1; P_HY2=1; P_ARGO=1; }
+        apply_protocol_selection "$PROTOCOLS" || apply_protocol_selection "A"
         CERT_MODE="${CERT_MODE:-self}"
         if [ "${REALITY_SNI:-}" = "auto" ]; then
             install_deps
@@ -1602,6 +2067,8 @@ interactive_wizard() {
         else
             REALITY_SNI="${REALITY_SNI:-www.microsoft.com}"
         fi
+        ENABLE_ECH="${ENABLE_ECH:-0}"
+        PREFER_443="${PREFER_443:-0}"
         ENABLE_TFO="${ENABLE_TFO:-0}"
         OUTBOUND_STRATEGY="${OUTBOUND_STRATEGY:-prefer_ipv4}"
         SUB_TIMEOUT="${SUB_TIMEOUT:-900}"
@@ -1622,9 +2089,9 @@ interactive_wizard() {
     fi
 
     # 1. 服务器网络类型
-    echo -e "\n${BOLD}[步骤 1/5] 服务器网络类型：${NC}"
-    echo -e "  ${YELLOW}1.${NC} 独立公网 IP VPS ${GREEN}(默认，常规 VPS 选此项)${NC}"
-    echo -e "  ${YELLOW}2.${NC} NAT VPS (仅保留 Argo + IPv6 节点，不空跑多余直连进程)"
+    echo -e "\n${BRAND}${BOLD}[步骤 1/5]${NC} ${BOLD}服务器网络类型${NC}"
+    echo -e "  ${YELLOW}1.${NC} 独立公网 IP VPS ${DIM}(默认，常规 VPS 选此项)${NC}"
+    echo -e "  ${YELLOW}2.${NC} NAT VPS ${DIM}(仅保留 Argo + IPv6 节点，不空跑多余直连进程)${NC}"
     local mode_in=""
     prompt_read "请选择 [1-2] (默认 1): " mode_in
     VPS_MODE="${mode_in:-1}"
@@ -1642,34 +2109,34 @@ interactive_wizard() {
     fi
 
     # 2. 协议选择
-    echo -e "\n${BOLD}[步骤 2/5] 请选择要安装的协议组合：${NC}"
-    echo -e "  ${GREEN}A.${NC} ${BOLD}常规线路黄金组合 (强烈推荐)${NC}"
-    echo -e "     └─ VLESS-Reality-Vision + Hysteria2 + Argo双路径(ECH+优选)"
-    echo -e "  ${GREEN}B.${NC} ${BOLD}极简纯直连组合 (单核心零负担)${NC}"
-    echo -e "     └─ VLESS-Reality-Vision + Hysteria2 + TUIC v5"
-    echo -e "  ${GREEN}C.${NC} ${BOLD}强抗封锁组合${NC}"
-    echo -e "     └─ VLESS-Reality-Vision + AnyTLS + Hysteria2 + Mieru + Argo"
-    echo -e "  ${YELLOW}D.${NC} ${BOLD}自定义逐项多选${NC} (从 10 种协议中自由勾选)"
+    echo -e "\n${BRAND}${BOLD}[步骤 2/5]${NC} ${BOLD}请选择要安装的协议组合${NC}"
+    echo -e "  ${GREEN}A.${NC} ${BOLD}全平台高稳纯 TCP 组合 ${GREEN}(默认推荐)${NC}"
+    echo -e "     ${DIM}└─ VLESS-Reality-Vision + Argo三路径(VMess/VLESS/Trojan) · 100%兼容新老客户端${NC}"
+    echo -e "  ${CYAN}B.${NC} ${BOLD}现代双 TCP 抗特征组合${NC}"
+    echo -e "     ${DIM}└─ VLESS-Reality-Vision + AnyTLS(动态随机填充) + Argo三路径 · 附带老版兼容订阅${NC}"
+    echo -e "  ${YELLOW}C.${NC} ${BOLD}极简直连 + 可选加速组合${NC}"
+    echo -e "     ${DIM}└─ VLESS-Reality-Vision + AnyTLS + Hysteria2(可选UDP加速，受移动网络策略影响)${NC}"
+    echo -e "  ${YELLOW}D.${NC} ${BOLD}自定义逐项多选${NC} ${DIM}(从 10 种协议中按需自由勾选)${NC}"
     local preset=""
     prompt_read "请选择方案 [A/B/C/D] (默认 A): " preset
     preset=$(echo "${preset:-A}" | tr '[:lower:]' '[:upper:]')
 
     if [ "$preset" = "D" ]; then
-        echo -e "\n${CYAN}--- 可选协议清单 (输入序号，用空格分隔，例如: 1 2 3 7) ---${NC}"
-        echo -e "  ${YELLOW}1.${NC} VLESS-Reality-Vision  (TCP 主力抗封锁，免证书，最推荐)"
-        echo -e "  ${YELLOW}2.${NC} Hysteria2             (QUIC/UDP，一般线路晚高峰/4K 提速利器)"
-        echo -e "  ${YELLOW}3.${NC} Argo 隧道双路径       (VLESS-WS + Trojan-WS，支持固定Token或临时隧道)"
-        echo -e "  ${YELLOW}4.${NC} TUIC v5               (QUIC + BBR + 0-RTT，低延迟 UDP/游戏)"
-        echo -e "  ${YELLOW}5.${NC} AnyTLS                (动态 Padding 抗特征 TCP 协议)"
-        echo -e "  ${YELLOW}6.${NC} VLESS-Reality-gRPC    (Reality 多路复用模式)"
-        echo -e "  ${YELLOW}7.${NC} Snell v4 双栈         (独立进程，Surge / Clash Verge / Mihomo 专属)"
-        echo -e "  ${YELLOW}8.${NC} Mieru (TCP)           (独立进程，高隐蔽强抗 DPI 协议)"
-        echo -e "  ${YELLOW}9.${NC} Sudoku                (独立进程，AEAD + 动态填充，Mihomo 原生)"
-        echo -e " ${YELLOW}10.${NC} Shadowsocks           (轻量级原生加密，IPv6/双栈备用)"
+        echo -e "\n${CYAN}--- 可选协议清单 (输入序号，用空格分隔，例如: 1 3 5) ---${NC}"
+        echo -e "  ${YELLOW}1.${NC} VLESS-Reality-Vision  ${DIM}(TCP 主力抗封锁，免证书，最推荐)${NC}"
+        echo -e "  ${YELLOW}2.${NC} Hysteria2             ${DIM}(QUIC/UDP 可选加速，受部分移动网络 UDP 策略影响)${NC}"
+        echo -e "  ${YELLOW}3.${NC} Argo 三路径隧道       ${DIM}(VMess-WS + VLESS-WS + Trojan-WS，支持固定/临时隧道)${NC}"
+        echo -e "  ${YELLOW}4.${NC} TUIC v5               ${DIM}(QUIC + BBR + 0-RTT，低延迟 UDP 可选)${NC}"
+        echo -e "  ${YELLOW}5.${NC} AnyTLS                ${DIM}(单机动态随机 Padding 抗特征 TCP 协议，需新版内核)${NC}"
+        echo -e "  ${YELLOW}6.${NC} VLESS-Reality-gRPC    ${DIM}(Reality 多路复用模式)${NC}"
+        echo -e "  ${YELLOW}7.${NC} Snell v4 双栈         ${DIM}(独立进程，Surge / Clash Verge / Mihomo 专属)${NC}"
+        echo -e "  ${YELLOW}8.${NC} Mieru (TCP)           ${DIM}(独立进程，高隐蔽强抗 DPI 协议，需 Mihomo 内核)${NC}"
+        echo -e "  ${YELLOW}9.${NC} Sudoku                ${DIM}(独立进程，AEAD + 动态填充，Mihomo 原生)${NC}"
+        echo -e " ${YELLOW}10.${NC} Shadowsocks           ${DIM}(轻量级原生加密，IPv6/双栈备用)${NC}"
         while true; do
             local choices=""
-            prompt_read "请输入要安装的协议编号 (空格分隔，默认 1 2 3): " choices
-            choices="${choices:-1 2 3}"
+            prompt_read "请输入要安装的协议编号 (空格分隔，默认 1 3): " choices
+            choices="${choices:-1 3}"
             if apply_protocol_selection "$choices"; then break; fi
             echo -e "${RED}未识别到有效编号，请重新输入！${NC}"
         done
@@ -1677,14 +2144,16 @@ interactive_wizard() {
         apply_protocol_selection "$preset" || apply_protocol_selection "A"
     fi
 
+    warn_modern_protocols
+
     # 3. 证书模式 & 智能伪装域名优选
-    echo -e "\n${BOLD}[步骤 3/5] 证书与伪装域名配置：${NC}"
+    echo -e "\n${BRAND}${BOLD}[步骤 3/5]${NC} ${BOLD}证书与伪装域名配置${NC}"
     CERT_MODE="self"
     if [ $((P_HY2 + P_TUIC + P_ANYTLS)) -gt 0 ]; then
-        echo -e "  ${GREEN}1.${NC} 零配置自签名证书 (无需域名，直接可用)"
-        echo -e "  ${YELLOW}2.${NC} 自有域名申请 ACME 正式证书 (需域名已解析到本机且 80 端口空闲，免跳过验证)"
+        echo -e "  ${GREEN}1.${NC} 零配置自签名证书 ${DIM}(无需域名，开箱即用)${NC}"
+        echo -e "  ${YELLOW}2.${NC} 自有域名申请 ACME 正式证书 ${DIM}(需域名已解析到本机且 80 端口空闲，免跳过验证)${NC}"
         local cm_in=""
-        prompt_read "请选择 Hysteria2/TUIC/AnyTLS 证书模式 [1-2] (默认 1): " cm_in
+        prompt_read "请选择 AnyTLS/Hysteria2/TUIC 证书模式 [1-2] (默认 1): " cm_in
         if [ "${cm_in:-1}" = "2" ]; then
             local dom_in=""
             prompt_read "请输入已解析到本 VPS 的域名 (例如 node.example.com): " dom_in
@@ -1702,10 +2171,22 @@ interactive_wizard() {
         REALITY_SNI="www.microsoft.com"
     fi
 
-    # 4. Argo 固定/临时模式 & Hy2 端口跳跃
-    echo -e "\n${BOLD}[步骤 4/5] 高级抗封锁与线路加速选项：${NC}"
+    # 4. 端口优选、Argo 模式、ECH 开关与网络细节
+    echo -e "\n${BRAND}${BOLD}[步骤 4/5]${NC} ${BOLD}抗封锁端口与隧道选项${NC}"
+    PREFER_443="0"
+    if [ "$VPS_MODE" = "1" ] && [ $((P_REALITY_VISION + P_ANYTLS + P_REALITY_GRPC)) -gt 0 ]; then
+        if is_tcp_443_available; then
+            local p443_in=""
+            prompt_read "检测到标准 TCP 443 端口空闲，是否优先用于主力直连协议(降低高位端口特征)? [Y/n] (默认 Y): " p443_in
+            [[ ! "${p443_in:-Y}" =~ ^[Nn]$ ]] && PREFER_443="1"
+        else
+            echo -e "  ${DIM}提示：本机 TCP 443 端口已被其他服务占用，将自动分配高熵随机端口。${NC}"
+        fi
+    fi
+
+    ENABLE_ECH="0"
     if [ $P_ARGO -eq 1 ]; then
-        echo -e "  ${CYAN}Argo 隧道模式：直接回车使用临时隧道；如需永久固定域名，请输入 Cloudflare Zero Trust Token${NC}"
+        echo -e "  ${CYAN}Argo 三路径隧道 (VMess/VLESS/Trojan)：回车用临时隧道，或填入 CF Zero Trust 固定 Token${NC}"
         local tk_in="" dm_in=""
         prompt_read "Cloudflare Argo 固定隧道 Token (留空则用临时隧道): " tk_in
         if [ -n "$tk_in" ]; then
@@ -1715,12 +2196,15 @@ interactive_wizard() {
                 ARGO_DOMAIN="$dm_in"
             fi
         fi
+        local ech_in=""
+        prompt_read "是否为 Clash 现代版订阅中的 Argo 节点开启 ECH (部分弱网 DNS 易超时)? [y/N] (默认 N): " ech_in
+        [[ "${ech_in:-N}" =~ ^[Yy]$ ]] && ENABLE_ECH="1" || ENABLE_ECH="0"
     fi
 
     HY2_HOP_RANGE="none"
     if [ $P_HY2 -eq 1 ] && [ "$VPS_MODE" = "1" ]; then
         local hop_in=""
-        prompt_read "是否为 Hysteria2 开启 UDP 端口跳跃 (常规线路防运营商 UDP 限速)? [y/N] (默认 N): " hop_in
+        prompt_read "是否为 Hysteria2 开启 UDP 端口跳跃 (需外部防火墙放行对应 UDP 区间)? [y/N] (默认 N): " hop_in
         if [[ "${hop_in:-N}" =~ ^[Yy]$ ]]; then
             local range_in=""
             prompt_read "请输入跳跃端口范围 (格式 起始-结束，默认 32000-32050): " range_in
@@ -1742,9 +2226,9 @@ interactive_wizard() {
     esac
 
     # 5. 订阅服务安全策略
-    echo -e "\n${BOLD}[步骤 5/5] 订阅链接托管安全策略：${NC}"
-    echo -e "  ${GREEN}1.${NC} 临时开放 15 分钟后自动关闭并封堵端口 ${GREEN}(推荐，安全防暴露)${NC}"
-    echo -e "  ${YELLOW}2.${NC} 长期常驻运行 (含 32 位随机路径，随时可拉取更新)"
+    echo -e "\n${BRAND}${BOLD}[步骤 5/5]${NC} ${BOLD}订阅链接托管安全策略${NC}"
+    echo -e "  ${GREEN}1.${NC} 临时开放 15 分钟后自动关闭并封堵端口 ${DIM}(推荐，防公网长期暴露；导入后亦可立即 nyx sub-off)${NC}"
+    echo -e "  ${YELLOW}2.${NC} 长期常驻运行 ${DIM}(含 32 位随机路径，随时可拉取更新)${NC}"
     local sub_mode=""
     prompt_read "请选择 [1-2] (默认 1): " sub_mode
     [ "${sub_mode:-1}" = "2" ] && SUB_TIMEOUT="0" || SUB_TIMEOUT="900"
@@ -1758,7 +2242,7 @@ deploy_all() {
 
     clear
     print_banner
-    echo -e "${GREEN}${BOLD}  正在按需部署所选协议模块...${NC}\n"
+    echo -e "  ${GREEN}${BOLD}正在按需部署所选协议模块...${NC}\n"
 
     show_progress 3 "正在清理旧服务与防火墙记录..."
     stop_all_services
@@ -1769,6 +2253,7 @@ deploy_all() {
     optimize_network "$ENABLE_TFO"
     detect_arch
     write_sni_scanner
+    write_qr_tool
 
     mkdir -p "${WORK_DIR}/cert" "${CONF_DIR}" "${WEB_ROOT}"
     echo "$NYX_VERSION" > "${CONF_DIR}/version"
@@ -1786,9 +2271,9 @@ deploy_all() {
             direct_host="[${server_ipv6}]"
             direct_yaml_host="$server_ipv6"
         else
-            echo -e "\n${YELLOW}提示：NAT 模式下未检测到公网 IPv6，已自动关闭直连协议，仅部署 Argo 隧道。${NC}"
-            P_REALITY_VISION=0; P_HY2=0; P_TUIC=0; P_ANYTLS=0; P_REALITY_GRPC=0
-            P_SNELL=0; P_MIERU=0; P_SUDOKU=0; P_SS=0; P_ARGO=1
+            echo -e "\n${YELLOW}提示：NAT 模式下未检测到公网 IPv6，已自动关闭直连协议，仅部署 Argo 三路径隧道。${NC}"
+            reset_protocol_flags
+            P_ARGO=1
         fi
     else
         if [ -n "$server_ip" ]; then
@@ -1902,7 +2387,7 @@ deploy_all() {
         issue_tls_certificate "$CERT_MODE" "$ACME_DOMAIN" "$REALITY_SNI"
     fi
 
-    show_progress 58 "正在加载或生成独立协议密钥与离散端口..."
+    show_progress 58 "正在加载或生成独立协议密钥、随机填充策略与离散端口..."
     local reality_priv="" reality_pub="" reality_sid=""
     if [ $((P_REALITY_VISION + P_REALITY_GRPC)) -gt 0 ]; then
         if [ "${KEEP_CREDS:-1}" = "1" ] && grep -q "^REALITY_PRIV=" "${CONF_DIR}/creds.env" 2>/dev/null; then
@@ -1919,8 +2404,9 @@ deploy_all() {
         reality_sid=$(load_or_gen_cred "REALITY_SID" "openssl rand -hex 8")
     fi
 
-    local uuid_argo_vl uuid_argo_tr uuid_rel_v uuid_rel_g uuid_tuic
+    local uuid_argo_vl uuid_argo_vm uuid_argo_tr uuid_rel_v uuid_rel_g uuid_tuic
     uuid_argo_vl=$(load_or_gen_cred "UUID_ARGO_VL" "cat /proc/sys/kernel/random/uuid")
+    uuid_argo_vm=$(load_or_gen_cred "UUID_ARGO_VM" "cat /proc/sys/kernel/random/uuid")
     uuid_argo_tr=$(load_or_gen_cred "UUID_ARGO_TR" "openssl rand -hex 16")
     uuid_rel_v=$(load_or_gen_cred "UUID_REL_V" "cat /proc/sys/kernel/random/uuid")
     uuid_rel_g=$(load_or_gen_cred "UUID_REL_G" "cat /proc/sys/kernel/random/uuid")
@@ -1935,27 +2421,54 @@ deploy_all() {
     pass_mieru=$(load_or_gen_cred "PASS_MIERU" "openssl rand -hex 14")
     pass_sudoku=$(load_or_gen_cred "PASS_SUDOKU" "openssl rand -hex 14")
 
-    local urlpath_vl urlpath_tr grpc_service mieru_user ss_method
+    local urlpath_vl urlpath_vm urlpath_tr grpc_service mieru_user ss_method anytls_padding_json
     urlpath_vl=$(load_or_gen_cred "PATH_VL" "echo vl-\$(openssl rand -hex 5)")
+    urlpath_vm=$(load_or_gen_cred "PATH_VM" "echo vm-\$(openssl rand -hex 5)")
     urlpath_tr=$(load_or_gen_cred "PATH_TR" "echo tr-\$(openssl rand -hex 5)")
     grpc_service=$(load_or_gen_cred "GRPC_SVC" "echo gr-\$(openssl rand -hex 5)")
     mieru_user=$(load_or_gen_cred "MIERU_USER" "echo mu_\$(openssl rand -hex 4)")
+    anytls_padding_json=$(load_or_gen_cred "ANYTLS_PADDING_JSON" "gen_random_anytls_padding")
     ss_method="aes-128-gcm"
 
-    # 离散分配端口并精确放行
-    local p_argo_entry=0 p_argo_vl=0 p_argo_tr=0
+    # 离散分配端口（支持标准 443 优先分配给主力直连 TCP 协议）
+    USED_PORTS_IN_RUN=""
+    local p_argo_entry=0 p_argo_vl=0 p_argo_vm=0 p_argo_tr=0
     local p_rel_v=0 p_rel_g=0 p_hy2=0 p_tuic=0 p_anytls=0 p_ss=0 p_snell=0 p_mieru=0 p_sudoku=0
+    local assigned_443=0
 
     if [ $P_ARGO -eq 1 ]; then
         p_argo_entry=$(alloc_port "ARGO_ENTRY" 11000 14900)
         p_argo_vl=$(alloc_port "ARGO_VL" 11000 14900)
+        p_argo_vm=$(alloc_port "ARGO_VM" 11000 14900)
         p_argo_tr=$(alloc_port "ARGO_TR" 11000 14900)
     fi
-    if [ $P_REALITY_VISION -eq 1 ]; then p_rel_v=$(alloc_port "REALITY_VISION" 15000 58000); open_firewall_port "$p_rel_v" "tcp"; fi
-    if [ $P_REALITY_GRPC -eq 1 ]; then p_rel_g=$(alloc_port "REALITY_GRPC" 15000 58000); open_firewall_port "$p_rel_g" "tcp"; fi
+
+    if [ $P_REALITY_VISION -eq 1 ]; then
+        if [ "${PREFER_443:-0}" = "1" ] && [ $assigned_443 -eq 0 ] && ! is_port_in_use 443; then
+            p_rel_v=443; assigned_443=1; USED_PORTS_IN_RUN="${USED_PORTS_IN_RUN} 443"; save_port_env "REALITY_VISION" 443
+        else
+            p_rel_v=$(alloc_port "REALITY_VISION" 15000 58000)
+        fi
+        open_firewall_port "$p_rel_v" "tcp"
+    fi
+    if [ $P_ANYTLS -eq 1 ]; then
+        if [ "${PREFER_443:-0}" = "1" ] && [ $assigned_443 -eq 0 ] && ! is_port_in_use 443; then
+            p_anytls=443; assigned_443=1; USED_PORTS_IN_RUN="${USED_PORTS_IN_RUN} 443"; save_port_env "ANYTLS" 443
+        else
+            p_anytls=$(alloc_port "ANYTLS" 15000 58000)
+        fi
+        open_firewall_port "$p_anytls" "tcp"
+    fi
+    if [ $P_REALITY_GRPC -eq 1 ]; then
+        if [ "${PREFER_443:-0}" = "1" ] && [ $assigned_443 -eq 0 ] && ! is_port_in_use 443; then
+            p_rel_g=443; assigned_443=1; USED_PORTS_IN_RUN="${USED_PORTS_IN_RUN} 443"; save_port_env "REALITY_GRPC" 443
+        else
+            p_rel_g=$(alloc_port "REALITY_GRPC" 15000 58000)
+        fi
+        open_firewall_port "$p_rel_g" "tcp"
+    fi
     if [ $P_HY2 -eq 1 ]; then p_hy2=$(alloc_port "HYSTERIA2" 15000 58000); open_firewall_port "$p_hy2" "udp"; fi
     if [ $P_TUIC -eq 1 ]; then p_tuic=$(alloc_port "TUIC" 15000 58000); open_firewall_port "$p_tuic" "udp"; fi
-    if [ $P_ANYTLS -eq 1 ]; then p_anytls=$(alloc_port "ANYTLS" 15000 58000); open_firewall_port "$p_anytls" "tcp"; fi
     if [ $P_SS -eq 1 ]; then p_ss=$(alloc_port "SHADOWSOCKS" 15000 58000); open_firewall_port "$p_ss" "both"; fi
     if [ $P_SNELL -eq 1 ]; then p_snell=$(alloc_port "SNELL" 15000 58000); open_firewall_port "$p_snell" "both"; fi
     if [ $P_MIERU -eq 1 ]; then p_mieru=$(alloc_port "MIERU" 15000 58000); open_firewall_port "$p_mieru" "tcp"; fi
@@ -1974,21 +2487,19 @@ deploy_all() {
     local sub_port
     if [ "$VPS_MODE" = "2" ] && [ -n "$NAT_SUB_PORT" ]; then
         sub_port="$NAT_SUB_PORT"
-        grep -v "^SUB_PORT=" "${CONF_DIR}/ports.env" > "${CONF_DIR}/ports.env.tmp" 2>/dev/null || true
-        echo "SUB_PORT=${sub_port}" >> "${CONF_DIR}/ports.env.tmp"
-        mv -f "${CONF_DIR}/ports.env.tmp" "${CONF_DIR}/ports.env"
+        save_port_env "SUB_PORT" "$sub_port"
     else
         sub_port=$(alloc_port "SUB_PORT" 25000 55000)
     fi
 
-    # 3. 安全生成并校验 Sing-box 配置
+    # 3. 安全生成并校验 Sing-box 1.12+ 配置
     if [ $need_singbox -eq 1 ]; then
         show_progress 64 "正在生成并校验 Sing-box 按需配置..."
         export P_ARGO P_REALITY_VISION P_REALITY_GRPC P_ANYTLS P_HY2 P_TUIC P_SS ENABLE_TFO
-        export p_argo_vl p_argo_tr p_rel_v p_rel_g p_anytls p_hy2 p_tuic p_ss
-        export uuid_argo_vl uuid_argo_tr uuid_rel_v uuid_rel_g uuid_tuic
-        export urlpath_vl urlpath_tr grpc_service REALITY_SNI TLS_SNI reality_priv reality_sid
-        export pass_anytls pass_hy2 pass_tuic pass_ss ss_method WORK_DIR OUTBOUND_STRATEGY
+        export p_argo_vl p_argo_vm p_argo_tr p_rel_v p_rel_g p_anytls p_hy2 p_tuic p_ss
+        export uuid_argo_vl uuid_argo_vm uuid_argo_tr uuid_rel_v uuid_rel_g uuid_tuic
+        export urlpath_vl urlpath_vm urlpath_tr grpc_service REALITY_SNI TLS_SNI reality_priv reality_sid
+        export pass_anytls pass_hy2 pass_tuic pass_ss ss_method anytls_padding_json WORK_DIR OUTBOUND_STRATEGY
 
         python3 - <<'PYEOF'
 import json, os
@@ -2013,6 +2524,19 @@ if flag("P_ARGO"):
         "transport": {
             "type": "ws",
             "path": "/" + os.environ["urlpath_vl"],
+            "max_early_data": 2048,
+            "early_data_header_name": "Sec-WebSocket-Protocol"
+        }
+    })
+    inbounds.append({
+        "type": "vmess",
+        "tag": "argo-vmess-in",
+        "listen": "127.0.0.1",
+        "listen_port": int(os.environ["p_argo_vm"]),
+        "users": [{"uuid": os.environ["uuid_argo_vm"], "alterId": 0}],
+        "transport": {
+            "type": "ws",
+            "path": "/" + os.environ["urlpath_vm"],
             "max_early_data": 2048,
             "early_data_header_name": "Sec-WebSocket-Protocol"
         }
@@ -2073,6 +2597,16 @@ if flag("P_REALITY_GRPC"):
     })
 
 if flag("P_ANYTLS"):
+    try:
+        pad_scheme = json.loads(os.environ.get("anytls_padding_json", "[]"))
+        if not isinstance(pad_scheme, list) or len(pad_scheme) < 5:
+            raise ValueError("fallback")
+    except Exception:
+        pad_scheme = [
+            "stop=8", "0=28-42", "1=110-380",
+            "2=360-520,c,480-960,c,480-960,c,480-960",
+            "3=10-20,480-980", "4=480-980", "5=480-980", "6=480-980", "7=480-980"
+        ]
     inbounds.append({
         "type": "anytls",
         "tag": "anytls-in",
@@ -2080,17 +2614,7 @@ if flag("P_ANYTLS"):
         "listen_port": int(os.environ["p_anytls"]),
         "tcp_fast_open": tfo,
         "users": [{"password": os.environ["pass_anytls"]}],
-        "padding_scheme": [
-            "stop=8",
-            "0=30-30",
-            "1=100-400",
-            "2=400-500,c,500-1000,c,500-1000,c,500-1000,c,500-1000",
-            "3=9-9,500-1000",
-            "4=500-1000",
-            "5=500-1000",
-            "6=500-1000",
-            "7=500-1000"
-        ],
+        "padding_scheme": pad_scheme,
         "tls": {
             "enabled": True,
             "server_name": tls_sni,
@@ -2181,7 +2705,7 @@ PYEOF
         create_systemd_service "nyx-singbox" "Nyx Sing-box Core" "${WORK_DIR}/sing-box run -c ${WORK_DIR}/singbox.json"
     fi
 
-    # 4. 按需启动独立进程 (Snell / Mieru / Sudoku / Argo)
+    # 4. 按需启动独立进程 (Snell / Mieru / Sudoku / Argo 三路径)
     local snell_ok=0
     if [ $P_SNELL -eq 1 ] && [ -x "${WORK_DIR}/snell-server" ]; then
         show_progress 70 "正在启动 Snell v4 双栈服务..."
@@ -2255,7 +2779,7 @@ EOF
 
     local argo_domain="" argo_mode_desc="未启用"
     if [ $P_ARGO -eq 1 ]; then
-        show_progress 80 "正在启动单 Argo 双路径分流器与隧道..."
+        show_progress 80 "正在启动单 Argo 三路径分流器 (VMess/VLESS/Trojan) 与隧道..."
         cat > "${WORK_DIR}/argo_router.py" <<EOF
 import asyncio
 
@@ -2280,7 +2804,9 @@ async def handle_client(client_reader, client_writer):
         head = await asyncio.wait_for(client_reader.readuntil(b"\r\n\r\n"), timeout=10.0)
         first_line = head.split(b"\r\n", 1)[0]
         target_port = ${p_argo_vl}
-        if b"/${urlpath_tr}" in first_line:
+        if b"/${urlpath_vm}" in first_line:
+            target_port = ${p_argo_vm}
+        elif b"/${urlpath_tr}" in first_line:
             target_port = ${p_argo_tr}
         upstream_reader, upstream_writer = await asyncio.open_connection("127.0.0.1", target_port)
         upstream_writer.write(head)
@@ -2303,14 +2829,14 @@ async def main():
 if __name__ == "__main__":
     asyncio.run(main())
 EOF
-        create_systemd_service "nyx-argo-router" "Nyx Argo WS Path Router" "/usr/bin/python3 ${WORK_DIR}/argo_router.py" "nyx-singbox.service"
+        create_systemd_service "nyx-argo-router" "Nyx Argo Three-Path WS Router" "/usr/bin/python3 ${WORK_DIR}/argo_router.py" "nyx-singbox.service"
 
         local ips=4
         [ -z "$server_ip" ] && [ -n "$server_ipv6" ] && ips=6
 
         if [ -n "$ARGO_TOKEN" ] && [ -n "$ARGO_DOMAIN" ]; then
             argo_domain="$ARGO_DOMAIN"
-            argo_mode_desc="固定隧道 (${argo_domain} | 本地回源端口: http://127.0.0.1:${p_argo_entry})"
+            argo_mode_desc="固定隧道 (${argo_domain} | 回源端口: http://127.0.0.1:${p_argo_entry})"
             create_systemd_service "nyx-cloudflared" "Nyx Cloudflare Argo Fixed Tunnel" \
                 "${WORK_DIR}/cloudflared tunnel --no-autoupdate --edge-ip-version ${ips} run --token ${ARGO_TOKEN}" \
                 "nyx-argo-router.service"
@@ -2341,8 +2867,8 @@ EOF
         fi
     fi
 
-    # 5. 生成完整客户端配置 (含 DoH + ECH + 测速组 + 国内分流)
-    show_progress 92 "正在生成节点链接与带 DoH/分流的 Clash(Mihomo) 订阅..."
+    # 5. 生成完整客户端配置 (nodes.txt + 现代版 clash.yaml + 兼容版 clash-legacy.yaml + surge.conf)
+    show_progress 92 "正在生成节点链接与双版本 Clash 订阅 (现代版 + 老客户端兼容版)..."
     local ips_meta=4
     [ -z "$server_ip" ] && [ -n "$server_ipv6" ] && ips_meta=6
     local isp node_tag
@@ -2350,24 +2876,354 @@ EOF
     node_tag=$(echo "$isp" | sed -e 's/_/%20/g' -e 's/,/%2C/g')
     [[ -z "$node_tag" || "$node_tag" == "-" ]] && node_tag="Nyx"
 
-    local tfo_bool="false" tfo_q=""
-    [ "$ENABLE_TFO" = "1" ] && { tfo_bool="true"; tfo_q="&tfo=1"; }
+    export WORK_DIR VPS_MODE ENABLE_TFO ENABLE_ECH TLS_IS_OFFICIAL TLS_SNI REALITY_SNI
+    export direct_host direct_yaml_host server_ip server_ipv6 node_tag argo_domain
+    export P_REALITY_VISION P_HY2 P_TUIC P_ANYTLS P_REALITY_GRPC P_MIERU P_SUDOKU P_SS P_SNELL P_ARGO
+    export p_rel_v p_hy2 p_tuic p_anytls p_rel_g p_mieru p_sudoku p_ss p_snell
+    export uuid_rel_v uuid_rel_g uuid_tuic uuid_argo_vl uuid_argo_vm uuid_argo_tr
+    export reality_pub reality_sid pass_hy2 pass_tuic pass_anytls pass_mieru pass_sudoku pass_ss pass_snell
+    export mieru_user ss_method grpc_service urlpath_vl urlpath_vm urlpath_tr
+    export hy2_hop_active hy2_hop_start hy2_hop_end snell_ok mieru_ok sudoku_ok
 
-    local tls_skip_yaml="true" tls_insec_q="&insecure=1" tls_allow_insec_q="&allow_insecure=1"
-    local tls_connect_host="$direct_host" tls_connect_yaml="$direct_yaml_host"
-    if [ $TLS_IS_OFFICIAL -eq 1 ]; then
-        tls_skip_yaml="false"
-        tls_insec_q=""
-        tls_allow_insec_q=""
-        tls_connect_host="$TLS_SNI"
-        tls_connect_yaml="$TLS_SNI"
-    fi
+    local legacy_generated="0"
+    legacy_generated=$(python3 - <<'PYEOF'
+import base64, json, os
 
-    > "${WORK_DIR}/nodes.txt"
-    > "${WORK_DIR}/surge.conf"
+e = os.environ
+def flag(k): return e.get(k, "0") == "1"
 
-    cat > "${WORK_DIR}/clash.yaml" <<EOF
-mixed-port: 7890
+work_dir = e["WORK_DIR"]
+node_tag = e["node_tag"]
+tfo_bool = "true" if flag("ENABLE_TFO") else "false"
+tfo_q = "&tfo=1" if flag("ENABLE_TFO") else ""
+enable_ech = flag("ENABLE_ECH")
+
+direct_host = e.get("direct_host", "")
+direct_yaml_host = e.get("direct_yaml_host", "")
+server_ip = e.get("server_ip", "")
+server_ipv6 = e.get("server_ipv6", "")
+argo_domain = e.get("argo_domain", "")
+reality_sni = e["REALITY_SNI"]
+tls_sni = e["TLS_SNI"]
+
+if flag("TLS_IS_OFFICIAL"):
+    tls_skip_yaml = "false"
+    tls_insec_q = ""
+    tls_allow_insec_q = ""
+    tls_connect_host = tls_sni
+    tls_connect_yaml = tls_sni
+else:
+    tls_skip_yaml = "true"
+    tls_insec_q = "&insecure=1"
+    tls_allow_insec_q = "&allow_insecure=1"
+    tls_connect_host = direct_host
+    tls_connect_yaml = direct_yaml_host
+
+nodes = []
+surge_lines = []
+extra_lines = []
+modern_blocks = []
+modern_names = []
+legacy_blocks = []
+legacy_names = []
+
+def add_proxy(name, block_modern, is_legacy=True, block_legacy=None):
+    modern_names.append(name)
+    modern_blocks.append(block_modern)
+    if is_legacy:
+        legacy_names.append(name)
+        legacy_blocks.append(block_legacy if block_legacy is not None else block_modern)
+
+if direct_host:
+    if flag("P_REALITY_VISION"):
+        pn = f"{node_tag}-Reality-Vision"
+        nodes.append(
+            f"vless://{e['uuid_rel_v']}@{direct_host}:{e['p_rel_v']}"
+            f"?encryption=none&flow=xtls-rprx-vision&security=reality&sni={reality_sni}"
+            f"&fp=chrome&pbk={e['reality_pub']}&sid={e['reality_sid']}&type=tcp{tfo_q}#{pn}"
+        )
+        blk = f"""  - name: "{pn}"
+    type: vless
+    server: "{direct_yaml_host}"
+    port: {e['p_rel_v']}
+    uuid: {e['uuid_rel_v']}
+    network: tcp
+    tls: true
+    udp: true
+    tfo: {tfo_bool}
+    flow: xtls-rprx-vision
+    servername: {reality_sni}
+    reality-opts:
+      public-key: {e['reality_pub']}
+      short-id: "{e['reality_sid']}"
+    client-fingerprint: chrome"""
+        add_proxy(pn, blk, is_legacy=True)
+
+    if flag("P_ANYTLS"):
+        pn = f"{node_tag}-AnyTLS"
+        nodes.append(
+            f"anytls://{e['pass_anytls']}@{tls_connect_host}:{e['p_anytls']}"
+            f"?sni={tls_sni}{tls_insec_q}{tfo_q}#{pn}"
+        )
+        # 严格保持最简稳态字段，不写入 min-idle-session，规避安卓端断流坑
+        blk = f"""  - name: "{pn}"
+    type: anytls
+    server: "{tls_connect_yaml}"
+    port: {e['p_anytls']}
+    password: "{e['pass_anytls']}"
+    client-fingerprint: chrome
+    udp: true
+    tfo: {tfo_bool}
+    sni: {tls_sni}
+    skip-cert-verify: {tls_skip_yaml}"""
+        add_proxy(pn, blk, is_legacy=False)
+
+    if flag("P_HY2"):
+        pn = f"{node_tag}-Hysteria2"
+        mport_q = ""
+        mport_line = ""
+        if flag("hy2_hop_active"):
+            mport_q = f"&mport={e['hy2_hop_start']}-{e['hy2_hop_end']}"
+            mport_line = f"\n    ports: {e['hy2_hop_start']}-{e['hy2_hop_end']}"
+        nodes.append(
+            f"hysteria2://{e['pass_hy2']}@{tls_connect_host}:{e['p_hy2']}"
+            f"?sni={tls_sni}{tls_insec_q}{mport_q}#{pn}"
+        )
+        blk = f"""  - name: "{pn}"
+    type: hysteria2
+    server: "{tls_connect_yaml}"
+    port: {e['p_hy2']}{mport_line}
+    password: "{e['pass_hy2']}"
+    sni: {tls_sni}
+    skip-cert-verify: {tls_skip_yaml}
+    alpn:
+      - h3"""
+        add_proxy(pn, blk, is_legacy=True)
+
+    if flag("P_TUIC"):
+        pn = f"{node_tag}-TUICv5"
+        nodes.append(
+            f"tuic://{e['uuid_tuic']}:{e['pass_tuic']}@{tls_connect_host}:{e['p_tuic']}"
+            f"?congestion_control=bbr&alpn=h3&sni={tls_sni}&udp_relay_mode=native&reduce_rtt=1{tls_allow_insec_q}#{pn}"
+        )
+        blk = f"""  - name: "{pn}"
+    type: tuic
+    server: "{tls_connect_yaml}"
+    port: {e['p_tuic']}
+    uuid: {e['uuid_tuic']}
+    password: "{e['pass_tuic']}"
+    alpn:
+      - h3
+    reduce-rtt: true
+    udp-relay-mode: native
+    congestion-controller: bbr
+    sni: {tls_sni}
+    skip-cert-verify: {tls_skip_yaml}"""
+        add_proxy(pn, blk, is_legacy=True)
+
+    if flag("P_REALITY_GRPC"):
+        pn = f"{node_tag}-Reality-gRPC"
+        nodes.append(
+            f"vless://{e['uuid_rel_g']}@{direct_host}:{e['p_rel_g']}"
+            f"?encryption=none&security=reality&sni={reality_sni}&fp=chrome"
+            f"&pbk={e['reality_pub']}&sid={e['reality_sid']}&type=grpc"
+            f"&serviceName={e['grpc_service']}&mode=gun{tfo_q}#{pn}"
+        )
+        blk = f"""  - name: "{pn}"
+    type: vless
+    server: "{direct_yaml_host}"
+    port: {e['p_rel_g']}
+    uuid: {e['uuid_rel_g']}
+    network: grpc
+    tls: true
+    udp: true
+    tfo: {tfo_bool}
+    servername: {reality_sni}
+    grpc-opts:
+      grpc-service-name: {e['grpc_service']}
+    reality-opts:
+      public-key: {e['reality_pub']}
+      short-id: "{e['reality_sid']}"
+    client-fingerprint: chrome"""
+        add_proxy(pn, blk, is_legacy=True)
+
+    if flag("P_MIERU") and flag("mieru_ok"):
+        pn = f"{node_tag}-Mieru"
+        blk = f"""  - name: "{pn}"
+    type: mieru
+    server: "{direct_yaml_host}"
+    port: {e['p_mieru']}
+    transport: TCP
+    username: "{e['mieru_user']}"
+    password: "{e['pass_mieru']}"
+    multiplexing: MULTIPLEXING_LOW
+    handshake-mode: HANDSHAKE_STANDARD"""
+        add_proxy(pn, blk, is_legacy=False)
+        extra_lines.append(f"[Mieru]  server={direct_yaml_host} | port={e['p_mieru']} | user={e['mieru_user']} | pass={e['pass_mieru']}")
+
+    if flag("P_SUDOKU") and flag("sudoku_ok"):
+        pn = f"{node_tag}-Sudoku"
+        blk = f"""  - name: "{pn}"
+    type: sudoku
+    server: "{direct_yaml_host}"
+    port: {e['p_sudoku']}
+    key: "{e['pass_sudoku']}"
+    aead-method: aes-128-gcm
+    padding-min: 10
+    padding-max: 30"""
+        add_proxy(pn, blk, is_legacy=False)
+        extra_lines.append(f"[Sudoku] server={direct_yaml_host} | port={e['p_sudoku']} | key={e['pass_sudoku']} | aead=aes-128-gcm")
+
+    if flag("P_SS"):
+        pn = f"{node_tag}-Shadowsocks"
+        ss_b64 = base64.b64encode(f"{e['ss_method']}:{e['pass_ss']}".encode()).decode()
+        ss_tfo = "?tfo=1" if flag("ENABLE_TFO") else ""
+        nodes.append(f"ss://{ss_b64}@{direct_host}:{e['p_ss']}{ss_tfo}#{pn}")
+        blk = f"""  - name: "{pn}"
+    type: ss
+    server: "{direct_yaml_host}"
+    port: {e['p_ss']}
+    cipher: {e['ss_method']}
+    password: "{e['pass_ss']}"
+    udp: true
+    tfo: {tfo_bool}"""
+        add_proxy(pn, blk, is_legacy=True)
+
+if flag("P_SNELL") and flag("snell_ok"):
+    if e.get("VPS_MODE") != "2" and server_ip:
+        pn = f"{node_tag}-Snell-v4"
+        blk = f"""  - name: "{pn}"
+    type: snell
+    server: {server_ip}
+    port: {e['p_snell']}
+    psk: "{e['pass_snell']}"
+    version: 4
+    udp: true
+    tfo: {tfo_bool}"""
+        add_proxy(pn, blk, is_legacy=True)
+        sline = f"{pn} = snell, {server_ip}, {e['p_snell']}, psk={e['pass_snell']}, version=4, reuse=true, tfo={tfo_bool}"
+        surge_lines.append(sline)
+        extra_lines.append(f"[Snell]  {sline}")
+    if server_ipv6:
+        pn = f"{node_tag}-Snell-v6"
+        blk = f"""  - name: "{pn}"
+    type: snell
+    ip-version: ipv6
+    server: "{server_ipv6}"
+    port: {e['p_snell']}
+    psk: "{e['pass_snell']}"
+    version: 4
+    udp: true
+    tfo: {tfo_bool}"""
+        add_proxy(pn, blk, is_legacy=True)
+        sline6 = f"{pn} = snell, {server_ipv6}, {e['p_snell']}, psk={e['pass_snell']}, version=4, reuse=true, tfo={tfo_bool}"
+        surge_lines.append(sline6)
+        extra_lines.append(f"[Snell6] {sline6}")
+
+if flag("P_ARGO") and argo_domain:
+    argo_targets = [
+        (argo_domain, "Argo默认"),
+        ("cf.090227.xyz", "优选090227"),
+        ("cloudflare.182682.xyz", "优选182682"),
+        ("saas.sin.fan", "优选saas"),
+        ("cf.877774.xyz", "优选877774"),
+        ("skk.moe", "优选skk"),
+    ]
+    ech_snip = """
+    ech-opts:
+      enable: true
+      query-server-name: cloudflare-ech.com""" if enable_ech else ""
+
+    for d, label in argo_targets:
+        # 1) VMess-WS (全平台终极兼容)
+        pnm = f"{node_tag}-VMess-{label}"
+        vm_obj = {
+            "v": "2",
+            "ps": pnm,
+            "add": d,
+            "port": "443",
+            "id": e["uuid_argo_vm"],
+            "aid": "0",
+            "scy": "auto",
+            "net": "ws",
+            "type": "none",
+            "host": argo_domain,
+            "path": f"/{e['urlpath_vm']}?ed=2048",
+            "tls": "tls",
+            "sni": argo_domain
+        }
+        vm_b64 = base64.b64encode(json.dumps(vm_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).decode("ascii")
+        nodes.append(f"vmess://{vm_b64}")
+
+        blk_vm_base = f"""  - name: "{pnm}"
+    type: vmess
+    server: {d}
+    port: 443
+    uuid: {e['uuid_argo_vm']}
+    alterId: 0
+    cipher: auto
+    tls: true
+    udp: true
+    tfo: {tfo_bool}
+    servername: {argo_domain}{{ECH}}
+    network: ws
+    ws-opts:
+      path: /{e['urlpath_vm']}
+      max-early-data: 2048
+      early-data-header-name: Sec-WebSocket-Protocol
+      headers:
+        Host: {argo_domain}"""
+        add_proxy(pnm, blk_vm_base.replace("{ECH}", ech_snip), is_legacy=True, block_legacy=blk_vm_base.replace("{ECH}", ""))
+
+        # 2) VLESS-WS
+        pnv = f"{node_tag}-VLESS-{label}"
+        nodes.append(
+            f"vless://{e['uuid_argo_vl']}@{d}:443?encryption=none&security=tls"
+            f"&sni={argo_domain}&type=ws&host={argo_domain}&path=%2F{e['urlpath_vl']}%3Fed%3D2048#{pnv}"
+        )
+        blk_vl_base = f"""  - name: "{pnv}"
+    type: vless
+    server: {d}
+    port: 443
+    uuid: {e['uuid_argo_vl']}
+    tls: true
+    udp: true
+    tfo: {tfo_bool}
+    servername: {argo_domain}{{ECH}}
+    network: ws
+    ws-opts:
+      path: /{e['urlpath_vl']}
+      max-early-data: 2048
+      early-data-header-name: Sec-WebSocket-Protocol
+      headers:
+        Host: {argo_domain}"""
+        add_proxy(pnv, blk_vl_base.replace("{ECH}", ech_snip), is_legacy=True, block_legacy=blk_vl_base.replace("{ECH}", ""))
+
+        # 3) Trojan-WS
+        pnt = f"{node_tag}-Trojan-{label}"
+        nodes.append(
+            f"trojan://{e['uuid_argo_tr']}@{d}:443?security=tls&sni={argo_domain}"
+            f"&type=ws&host={argo_domain}&path=%2F{e['urlpath_tr']}%3Fed%3D2048#{pnt}"
+        )
+        blk_tr_base = f"""  - name: "{pnt}"
+    type: trojan
+    server: {d}
+    port: 443
+    password: "{e['uuid_argo_tr']}"
+    udp: true
+    tfo: {tfo_bool}
+    sni: {argo_domain}{{ECH}}
+    network: ws
+    ws-opts:
+      path: /{e['urlpath_tr']}
+      max-early-data: 2048
+      early-data-header-name: Sec-WebSocket-Protocol
+      headers:
+        Host: {argo_domain}"""
+        add_proxy(pnt, blk_tr_base.replace("{ECH}", ech_snip), is_legacy=True, block_legacy=blk_tr_base.replace("{ECH}", ""))
+
+def build_clash_yaml(blocks, names):
+    header = """mixed-port: 7890
 allow-lan: false
 mode: rule
 log-level: warning
@@ -2396,288 +3252,23 @@ dns:
     geoip-code: CN
 
 proxies:
-EOF
-
-    local proxy_names=()
-    local extra_lines=""
-
-    if [ -n "$direct_host" ]; then
-        if [ $P_REALITY_VISION -eq 1 ]; then
-            local pn="${node_tag}-Reality-Vision"
-            echo "vless://${uuid_rel_v}@${direct_host}:${p_rel_v}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${REALITY_SNI}&fp=chrome&pbk=${reality_pub}&sid=${reality_sid}&type=tcp${tfo_q}#${pn}" >> "${WORK_DIR}/nodes.txt"
-            proxy_names+=("$pn")
-            cat >> "${WORK_DIR}/clash.yaml" <<EOF
-  - name: "${pn}"
-    type: vless
-    server: "${direct_yaml_host}"
-    port: ${p_rel_v}
-    uuid: ${uuid_rel_v}
-    network: tcp
-    tls: true
-    udp: true
-    tfo: ${tfo_bool}
-    flow: xtls-rprx-vision
-    servername: ${REALITY_SNI}
-    reality-opts:
-      public-key: ${reality_pub}
-      short-id: "${reality_sid}"
-    client-fingerprint: chrome
-EOF
-        fi
-
-        if [ $P_HY2 -eq 1 ]; then
-            local pn="${node_tag}-Hysteria2"
-            local mport_q="" mport_yaml=""
-            if [ $hy2_hop_active -eq 1 ]; then
-                mport_q="&mport=${hy2_hop_start}-${hy2_hop_end}"
-                mport_yaml="    ports: ${hy2_hop_start}-${hy2_hop_end}"
-            fi
-            echo "hysteria2://${pass_hy2}@${tls_connect_host}:${p_hy2}?sni=${TLS_SNI}${tls_insec_q}${mport_q}#${pn}" >> "${WORK_DIR}/nodes.txt"
-            proxy_names+=("$pn")
-            cat >> "${WORK_DIR}/clash.yaml" <<EOF
-  - name: "${pn}"
-    type: hysteria2
-    server: "${tls_connect_yaml}"
-    port: ${p_hy2}
-${mport_yaml:+$mport_yaml
-}    password: "${pass_hy2}"
-    sni: ${TLS_SNI}
-    skip-cert-verify: ${tls_skip_yaml}
-    alpn:
-      - h3
-EOF
-        fi
-
-        if [ $P_TUIC -eq 1 ]; then
-            local pn="${node_tag}-TUICv5"
-            echo "tuic://${uuid_tuic}:${pass_tuic}@${tls_connect_host}:${p_tuic}?congestion_control=bbr&alpn=h3&sni=${TLS_SNI}&udp_relay_mode=native&reduce_rtt=1${tls_allow_insec_q}#${pn}" >> "${WORK_DIR}/nodes.txt"
-            proxy_names+=("$pn")
-            cat >> "${WORK_DIR}/clash.yaml" <<EOF
-  - name: "${pn}"
-    type: tuic
-    server: "${tls_connect_yaml}"
-    port: ${p_tuic}
-    uuid: ${uuid_tuic}
-    password: "${pass_tuic}"
-    alpn:
-      - h3
-    reduce-rtt: true
-    udp-relay-mode: native
-    congestion-controller: bbr
-    sni: ${TLS_SNI}
-    skip-cert-verify: ${tls_skip_yaml}
-EOF
-        fi
-
-        if [ $P_ANYTLS -eq 1 ]; then
-            local pn="${node_tag}-AnyTLS"
-            echo "anytls://${pass_anytls}@${tls_connect_host}:${p_anytls}?sni=${TLS_SNI}${tls_insec_q}${tfo_q}#${pn}" >> "${WORK_DIR}/nodes.txt"
-            proxy_names+=("$pn")
-            cat >> "${WORK_DIR}/clash.yaml" <<EOF
-  - name: "${pn}"
-    type: anytls
-    server: "${tls_connect_yaml}"
-    port: ${p_anytls}
-    password: "${pass_anytls}"
-    client-fingerprint: chrome
-    udp: true
-    tfo: ${tfo_bool}
-    sni: ${TLS_SNI}
-    skip-cert-verify: ${tls_skip_yaml}
-EOF
-        fi
-
-        if [ $P_REALITY_GRPC -eq 1 ]; then
-            local pn="${node_tag}-Reality-gRPC"
-            echo "vless://${uuid_rel_g}@${direct_host}:${p_rel_g}?encryption=none&security=reality&sni=${REALITY_SNI}&fp=chrome&pbk=${reality_pub}&sid=${reality_sid}&type=grpc&serviceName=${grpc_service}&mode=gun${tfo_q}#${pn}" >> "${WORK_DIR}/nodes.txt"
-            proxy_names+=("$pn")
-            cat >> "${WORK_DIR}/clash.yaml" <<EOF
-  - name: "${pn}"
-    type: vless
-    server: "${direct_yaml_host}"
-    port: ${p_rel_g}
-    uuid: ${uuid_rel_g}
-    network: grpc
-    tls: true
-    udp: true
-    tfo: ${tfo_bool}
-    servername: ${REALITY_SNI}
-    grpc-opts:
-      grpc-service-name: ${grpc_service}
-    reality-opts:
-      public-key: ${reality_pub}
-      short-id: "${reality_sid}"
-    client-fingerprint: chrome
-EOF
-        fi
-
-        if [ $P_MIERU -eq 1 ] && [ $mieru_ok -eq 1 ]; then
-            local pn="${node_tag}-Mieru"
-            proxy_names+=("$pn")
-            cat >> "${WORK_DIR}/clash.yaml" <<EOF
-  - name: "${pn}"
-    type: mieru
-    server: "${direct_yaml_host}"
-    port: ${p_mieru}
-    transport: TCP
-    username: "${mieru_user}"
-    password: "${pass_mieru}"
-    multiplexing: MULTIPLEXING_LOW
-    handshake-mode: HANDSHAKE_STANDARD
-EOF
-            extra_lines+="[Mieru]  server=${direct_yaml_host} | port=${p_mieru} | user=${mieru_user} | pass=${pass_mieru}\n"
-        fi
-
-        if [ $P_SUDOKU -eq 1 ] && [ $sudoku_ok -eq 1 ]; then
-            local pn="${node_tag}-Sudoku"
-            proxy_names+=("$pn")
-            cat >> "${WORK_DIR}/clash.yaml" <<EOF
-  - name: "${pn}"
-    type: sudoku
-    server: "${direct_yaml_host}"
-    port: ${p_sudoku}
-    key: "${pass_sudoku}"
-    aead-method: aes-128-gcm
-    padding-min: 10
-    padding-max: 30
-EOF
-            extra_lines+="[Sudoku] server=${direct_yaml_host} | port=${p_sudoku} | key=${pass_sudoku} | aead=aes-128-gcm\n"
-        fi
-
-        if [ $P_SS -eq 1 ]; then
-            local ss_b64 pn
-            ss_b64=$(printf "%s" "${ss_method}:${pass_ss}" | base64 | tr -d '\n')
-            pn="${node_tag}-Shadowsocks"
-            echo "ss://${ss_b64}@${direct_host}:${p_ss}${tfo_q/\&/\?}#${pn}" >> "${WORK_DIR}/nodes.txt"
-            proxy_names+=("$pn")
-            cat >> "${WORK_DIR}/clash.yaml" <<EOF
-  - name: "${pn}"
-    type: ss
-    server: "${direct_yaml_host}"
-    port: ${p_ss}
-    cipher: ${ss_method}
-    password: "${pass_ss}"
-    udp: true
-    tfo: ${tfo_bool}
-EOF
-        fi
-    fi
-
-    if [ $P_SNELL -eq 1 ] && [ $snell_ok -eq 1 ]; then
-        if [ "$VPS_MODE" != "2" ] && [ -n "$server_ip" ]; then
-            local pn="${node_tag}-Snell-v4"
-            proxy_names+=("$pn")
-            cat >> "${WORK_DIR}/clash.yaml" <<EOF
-  - name: "${pn}"
-    type: snell
-    server: ${server_ip}
-    port: ${p_snell}
-    psk: "${pass_snell}"
-    version: 4
-    udp: true
-    tfo: ${tfo_bool}
-EOF
-            local s_line="${pn} = snell, ${server_ip}, ${p_snell}, psk=${pass_snell}, version=4, reuse=true, tfo=${tfo_bool}"
-            echo "$s_line" >> "${WORK_DIR}/surge.conf"
-            extra_lines+="[Snell]  ${s_line}\n"
-        fi
-        if [ -n "$server_ipv6" ]; then
-            local pn="${node_tag}-Snell-v6"
-            proxy_names+=("$pn")
-            cat >> "${WORK_DIR}/clash.yaml" <<EOF
-  - name: "${pn}"
-    type: snell
-    ip-version: ipv6
-    server: "${server_ipv6}"
-    port: ${p_snell}
-    psk: "${pass_snell}"
-    version: 4
-    udp: true
-    tfo: ${tfo_bool}
-EOF
-            local s_line6="${pn} = snell, ${server_ipv6}, ${p_snell}, psk=${pass_snell}, version=4, reuse=true, tfo=${tfo_bool}"
-            echo "$s_line6" >> "${WORK_DIR}/surge.conf"
-            extra_lines+="[Snell6] ${s_line6}\n"
-        fi
-    fi
-
-    if [ $P_ARGO -eq 1 ] && [ -n "$argo_domain" ]; then
-        local argo_domains=("$argo_domain" "cf.090227.xyz" "cloudflare.182682.xyz" "saas.sin.fan" "cf.877774.xyz" "skk.moe")
-        local argo_labels=("Argo默认" "优选090227" "优选182682" "优选saas" "优选877774" "优选skk")
-
-        for idx in "${!argo_domains[@]}"; do
-            local d="${argo_domains[$idx]}" l="${argo_labels[$idx]}"
-            local pnv="${node_tag}-VLESS-${l}"
-            echo "vless://${uuid_argo_vl}@${d}:443?encryption=none&security=tls&sni=${argo_domain}&type=ws&host=${argo_domain}&path=%2F${urlpath_vl}%3Fed%3D2048#${pnv}" >> "${WORK_DIR}/nodes.txt"
-            proxy_names+=("$pnv")
-            cat >> "${WORK_DIR}/clash.yaml" <<EOF
-  - name: "${pnv}"
-    type: vless
-    server: ${d}
-    port: 443
-    uuid: ${uuid_argo_vl}
-    tls: true
-    udp: true
-    tfo: ${tfo_bool}
-    servername: ${argo_domain}
-    ech-opts:
-      enable: true
-      query-server-name: cloudflare-ech.com
-    network: ws
-    ws-opts:
-      path: /${urlpath_vl}
-      max-early-data: 2048
-      early-data-header-name: Sec-WebSocket-Protocol
-      headers:
-        Host: ${argo_domain}
-EOF
-            local pnt="${node_tag}-Trojan-${l}"
-            echo "trojan://${uuid_argo_tr}@${d}:443?security=tls&sni=${argo_domain}&type=ws&host=${argo_domain}&path=%2F${urlpath_tr}%3Fed%3D2048#${pnt}" >> "${WORK_DIR}/nodes.txt"
-            proxy_names+=("$pnt")
-            cat >> "${WORK_DIR}/clash.yaml" <<EOF
-  - name: "${pnt}"
-    type: trojan
-    server: ${d}
-    port: 443
-    password: "${uuid_argo_tr}"
-    udp: true
-    tfo: ${tfo_bool}
-    sni: ${argo_domain}
-    ech-opts:
-      enable: true
-      query-server-name: cloudflare-ech.com
-    network: ws
-    ws-opts:
-      path: /${urlpath_tr}
-      max-early-data: 2048
-      early-data-header-name: Sec-WebSocket-Protocol
-      headers:
-        Host: ${argo_domain}
-EOF
-        done
-    fi
-
-    cat >> "${WORK_DIR}/clash.yaml" <<EOF
+"""
+    sel_lines = "\n".join(f'      - "{n}"' for n in names)
+    footer = f"""
 
 proxy-groups:
   - name: 🚀 节点选择
     type: select
     proxies:
       - ⚡ 自动测速
-EOF
-    for pname in "${proxy_names[@]}"; do echo "      - \"${pname}\"" >> "${WORK_DIR}/clash.yaml"; done
-
-    cat >> "${WORK_DIR}/clash.yaml" <<EOF
+{sel_lines}
   - name: ⚡ 自动测速
     type: url-test
     url: https://www.gstatic.com/generate_204
     interval: 300
     tolerance: 50
     proxies:
-EOF
-    for pname in "${proxy_names[@]}"; do echo "      - \"${pname}\"" >> "${WORK_DIR}/clash.yaml"; done
-
-    cat >> "${WORK_DIR}/clash.yaml" <<EOF
+{sel_lines}
   - name: 🎯 全球直连
     type: select
     proxies:
@@ -2688,14 +3279,41 @@ rules:
   - DOMAIN-SUFFIX,cn,🎯 全球直连
   - GEOIP,CN,🎯 全球直连
   - MATCH,🚀 节点选择
-EOF
+"""
+    return header + "\n".join(blocks) + footer
+
+with open(f"{work_dir}/nodes.txt", "w", encoding="utf-8") as f:
+    f.write("\n".join(nodes) + ("\n" if nodes else ""))
+
+with open(f"{work_dir}/surge.conf", "w", encoding="utf-8") as f:
+    f.write("\n".join(surge_lines) + ("\n" if surge_lines else ""))
+
+with open(f"{work_dir}/extra_lines.txt", "w", encoding="utf-8") as f:
+    f.write("\n".join(extra_lines) if extra_lines else "无额外独立参数")
+
+with open(f"{work_dir}/clash.yaml", "w", encoding="utf-8") as f:
+    f.write(build_clash_yaml(modern_blocks, modern_names))
+
+legacy_path = f"{work_dir}/clash-legacy.yaml"
+if legacy_names:
+    with open(legacy_path, "w", encoding="utf-8") as f:
+        f.write(build_clash_yaml(legacy_blocks, legacy_names))
+    print("1")
+else:
+    if os.path.exists(legacy_path):
+        os.remove(legacy_path)
+    print("0")
+PYEOF
+)
 
     base64 "${WORK_DIR}/nodes.txt" | tr -d '\n' > "${WORK_DIR}/sub.txt"
     local sub_token
     sub_token=$(get_or_create_sub_token)
     rm -rf "$WEB_ROOT"
     mkdir -p "${WEB_ROOT}/${sub_token}"
-    cp -f "${WORK_DIR}/nodes.txt" "${WORK_DIR}/sub.txt" "${WORK_DIR}/clash.yaml" "${WORK_DIR}/surge.conf" "${WEB_ROOT}/${sub_token}/" 2>/dev/null || true
+    for fname in nodes.txt sub.txt clash.yaml clash-legacy.yaml surge.conf; do
+        [ -f "${WORK_DIR}/${fname}" ] && cp -f "${WORK_DIR}/${fname}" "${WEB_ROOT}/${sub_token}/" 2>/dev/null || true
+    done
 
     show_progress 97 "正在启动安全订阅服务..."
     start_sub_server "$sub_port" "$sub_token" "$SUB_TIMEOUT"
@@ -2707,48 +3325,63 @@ EOF
 
     local sub_url="http://${sub_host}:${sub_port}/${sub_token}/sub.txt"
     local clash_url="http://${sub_host}:${sub_port}/${sub_token}/clash.yaml"
+    local clash_legacy_url="http://${sub_host}:${sub_port}/${sub_token}/clash-legacy.yaml"
     local cert_desc="自签名证书 (${TLS_SNI})"
     [ $TLS_IS_OFFICIAL -eq 1 ] && cert_desc="ACME 正式证书 (${TLS_SNI}，已配置自动续期)"
     local hop_desc="未开启"
     [ $hy2_hop_active -eq 1 ] && hop_desc="UDP ${hy2_hop_start}-${hy2_hop_end} -> ${p_hy2}"
-    local sub_mode_desc="限时 15 分钟自动关闭 (防暴露，随时用 nyx 重开)"
+    local ech_desc="关闭 (默认稳态)"
+    [ "${ENABLE_ECH:-0}" = "1" ] && ech_desc="已开启 (仅现代版 clash.yaml)"
+    local sub_mode_desc="限时 15 分钟自动关闭 (建议导入后立刻执行 nyx sub-off)"
     [ "$SUB_TIMEOUT" -eq 0 ] && sub_mode_desc="长期常驻运行 (可用 nyx sub-off 随时关闭)"
+
+    local legacy_block=""
+    if [ "$legacy_generated" = "1" ]; then
+        legacy_block="5. 旧版安卓 Clash Meta (v2.8~v2.10) / 老内核专用兼容订阅 (自动剔除 AnyTLS/Mieru/Sudoku/ECH):
+${clash_legacy_url}"
+    else
+        legacy_block="5. 老客户端兼容订阅: 当前仅选择了现代新协议，无传统兼容节点，已跳过生成 clash-legacy.yaml。"
+    fi
 
     cat > "${WORK_DIR}/info.txt" <<EOF
 ============================ Nyx v${NYX_VERSION} 部署汇总 ============================
 [系统与网络配置]
   - 内核调优 : BBR + FQ + 自适应大缓冲 + MTU探测 | TFO=${ENABLE_TFO}
-  - 出站策略 : ${OUTBOUND_STRATEGY}
+  - 出站策略 : ${OUTBOUND_STRATEGY} | ECH=${ech_desc}
   - 伪装域名 : Reality=${REALITY_SNI} | 证书=${cert_desc}
   - Argo模式 : ${argo_mode_desc}
   - Hy2 跳跃 : ${hop_desc}
   - 开机自启 : $(has_systemd && echo "已注册 Systemd 服务 (VPS重启自动恢复)" || echo "后台守护模式")
   - 订阅策略 : ${sub_mode_desc}
 
-[通用 URI 节点链接]
+[通用 URI 单节点链接 (推荐直接复制或运行 nyx qr 终端扫码，免明文HTTP传输)]
 $(cat "${WORK_DIR}/nodes.txt")
 
 [额外参数明细 (Snell / Mieru / Sudoku)]
-$(echo -e "${extra_lines:-无额外独立参数}")
+$(cat "${WORK_DIR}/extra_lines.txt")
+
 ============================ 订阅导入链接 ============================
-1. 通用在线订阅 (v2rayN / Shadowrocket / Karing / NekoBox):
+1. 通用在线订阅 (v2rayN / v2rayNG / Shadowrocket / Karing / NekoBox):
 ${sub_url}
 
 2. 一键深度导入:
 sub://${sub_url}
 
-3. Clash Verge Rev / Mihomo 一键导入 (内置 DoH + ECH + 国内直连分流):
+3. Clash Verge Rev / 新版 CMFA (v2.11+) / FlClash 一键导入:
 clash://install-config?url=${clash_url}
 
-4. Clash / Mihomo YAML 直链:
+4. Clash / Mihomo 现代全功能 YAML 直链:
 ${clash_url}
 
+${legacy_block}
+
 ============================ 快捷运维管理 ============================
-  在终端直接输入  nyx  即可呼出交互式中文管理面板！
-  CLI命令: nyx {menu|sni|info|status|sub-on|sub-off|restart|update|self-update|outbound|version|install|uninstall}
+  输入 nyx 打开中文运维面板 | 输入 nyx qr 生成节点终端二维码 | 输入 nyx sub-off 立即关停订阅
+  CLI: nyx {menu|qr|sni|info|status|sub-on|sub-off|restart|update|self-update|outbound|version|install|uninstall}
 ========================================================================
 EOF
     chmod 600 "${WORK_DIR}/info.txt"
+    rm -f "${WORK_DIR}/extra_lines.txt"
 
     show_progress 100 "全部所选协议部署完成！"
     sleep 0.5
@@ -2757,47 +3390,117 @@ EOF
 }
 
 # ------------------------------------------------------------------------------
-# 交互式中文管理面板
+# 实时状态概览卡片 & 分组式中文运维面板 (无右边框，防多终端错位)
 # ------------------------------------------------------------------------------
+print_status_card() {
+    local sb_st="${DIM}○ 未安装${NC}"
+    if has_systemd && systemctl list-unit-files 2>/dev/null | grep -q "^nyx-singbox\.service"; then
+        if systemctl is-active --quiet nyx-singbox.service; then
+            sb_st="${GREEN}● sing-box${NC}"
+        else
+            sb_st="${RED}● sing-box(停)${NC}"
+        fi
+    fi
+
+    local argo_st="${DIM}○ 未启用${NC}"
+    if has_systemd && systemctl list-unit-files 2>/dev/null | grep -q "^nyx-cloudflared\.service"; then
+        local atype="临时"
+        grep -q "固定隧道" "${WORK_DIR}/info.txt" 2>/dev/null && atype="固定"
+        if systemctl is-active --quiet nyx-cloudflared.service; then
+            argo_st="${GREEN}● argo(${atype})${NC}"
+        else
+            argo_st="${RED}● argo(停)${NC}"
+        fi
+    fi
+
+    local sub_st="${DIM}○ 已关闭 (安全)${NC}"
+    if has_systemd && systemctl is-active --quiet nyx-sub.service 2>/dev/null; then
+        sub_st="${YELLOW}▲ 常驻开放${NC}"
+    elif [ -f "${WORK_DIR}/nyx-sub.pid" ]; then
+        local spid
+        spid=$(cat "${WORK_DIR}/nyx-sub.pid" 2>/dev/null)
+        if [[ "$spid" =~ ^[0-9]+$ ]] && kill -0 "$spid" 2>/dev/null; then
+            sub_st="${YELLOW}▲ 临时开放${NC}"
+        fi
+    fi
+
+    local cur_sni="未配置" cur_ob="prefer_ipv4"
+    if [ -f "${WORK_DIR}/singbox.json" ]; then
+        read -r cur_sni cur_ob < <(python3 - "${WORK_DIR}/singbox.json" <<'PYEOF' 2>/dev/null || echo "未配置 prefer_ipv4"
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+sni = "未配置"
+for ib in d.get("inbounds", []):
+    sn = ib.get("tls", {}).get("server_name", "")
+    if sn:
+        sni = sn
+        break
+ob = "prefer_ipv4"
+for o in d.get("outbounds", []):
+    if o.get("tag") == "direct":
+        ob = o.get("domain_resolver", {}).get("strategy", ob)
+        break
+print(sni, ob)
+PYEOF
+)
+    fi
+
+    local ports_brief="无直连端口"
+    if [ -f "${CONF_DIR}/opened_ports.list" ]; then
+        local sub_p=""
+        [ -f "${CONF_DIR}/ports.env" ] && sub_p=$(grep "^SUB_PORT=" "${CONF_DIR}/ports.env" 2>/dev/null | tail -n 1 | cut -d= -f2)
+        ports_brief=$(grep -v "^${sub_p:-0}/" "${CONF_DIR}/opened_ports.list" 2>/dev/null | head -n 4 | tr '\n' ' ' | sed 's/ $//')
+        [ -z "$ports_brief" ] && ports_brief="仅隧道"
+    fi
+
+    echo -e "${BRAND}╭─ 运行状态概览 ${DIM}────────────────────────────────────────────────────────${NC}"
+    echo -e "${DIM}│${NC}  核心: ${sb_st}    隧道: ${argo_st}    订阅: ${sub_st}"
+    echo -e "${DIM}│${NC}  SNI : ${CYAN}${cur_sni}${NC}    出站: ${cur_ob}    端口: ${DIM}${ports_brief}${NC}"
+    echo -e "${DIM}╰────────────────────────────────────────────────────────────────────────${NC}"
+}
+
 show_management_menu() {
     while true; do
         clear
         print_banner
-        echo -e "  ${YELLOW}1.${NC} 查看所有节点链接与订阅地址"
-        echo -e "  ${YELLOW}2.${NC} 查看服务运行状态与已放行端口"
-        echo -e "  ${YELLOW}3.${NC} 临时开启订阅链接 (15分钟自动关闭)"
-        echo -e "  ${YELLOW}4.${NC} 立即关闭订阅服务并封堵订阅端口"
-        echo -e "  ${YELLOW}5.${NC} 重启所有代理服务"
-        echo -e "  ${YELLOW}6.${NC} 在线更新 Sing-box / Cloudflared 至最新官方版"
-        echo -e "  ${YELLOW}7.${NC} 切换出站 IP 优先级 (IPv4优先 / IPv6优先 / 仅IPv4)"
-        echo -e "  ${GREEN}8.${NC} ${BOLD}伪装域名 (SNI) 智能优选与一键热更换${NC} (大站测速/同段扫描/体检)"
-        echo -e "  ${YELLOW}9.${NC} 重新选择协议 / 修改配置 (支持保留原端口与密钥)"
-        echo -e " ${CYAN}10.${NC} 检查版本与在线自更新 Nyx 脚本"
-        echo -e " ${RED}11.${NC} 彻底卸载清理 (自动回滚防火墙与端口跳跃规则)"
-        echo -e "  ${YELLOW}0.${NC} 退出面板"
-        echo -e "${CYAN}========================================================================${NC}"
+        print_status_card
+        echo ""
+        echo -e "  ${BRAND}[ 核心运维 ]${NC}"
+        echo -e "   ${YELLOW}1.${NC} 查看节点链接与订阅地址        ${YELLOW}2.${NC} ${GREEN}终端扫码导入单节点 (免HTTP)${NC}"
+        echo -e "   ${YELLOW}3.${NC} 服务状态与防火墙端口明细      ${YELLOW}4.${NC} 临时开启订阅 (15分钟关闭)"
+        echo -e "   ${YELLOW}5.${NC} 立即关闭订阅并封堵端口        ${YELLOW}6.${NC} 重启所有代理服务"
+        echo ""
+        echo -e "  ${BRAND}[ 协议与网络 ]${NC}"
+        echo -e "   ${YELLOW}7.${NC} ${CYAN}伪装域名 (SNI) 优选与热更换${NC}   ${YELLOW}8.${NC} 切换出站优先级 (v4/v6)"
+        echo -e "   ${YELLOW}9.${NC} 重新选择协议与配置 (保留凭证)"
+        echo ""
+        echo -e "  ${BRAND}[ 系统维护 ]${NC}"
+        echo -e "  ${YELLOW}10.${NC} 更新核心 (Sing-box / Argo)   ${YELLOW}11.${NC} 检查版本与在线自更新 Nyx"
+        echo -e "  ${RED}12.${NC} 彻底卸载并无痕回滚规则        ${DIM}0. 退出面板${NC}"
+        print_divider
 
         local opt=""
-        prompt_read "请输入操作编号 [0-11]: " opt
+        prompt_read "  请选择操作 [0-12]: " opt
         echo ""
         case "$opt" in
             1) [ -f "${WORK_DIR}/info.txt" ] && cat "${WORK_DIR}/info.txt" || echo -e "${RED}暂无部署信息${NC}" ;;
-            2) cmd_status ;;
-            3) cmd_sub_on 15 ;;
-            4) cmd_sub_off ;;
-            5) cmd_restart ;;
-            6) cmd_update_core ;;
-            7) cmd_switch_outbound ;;
-            8) cmd_sni_tool ;;
+            2) cmd_qr ;;
+            3) cmd_status ;;
+            4) cmd_sub_on 15 ;;
+            5) cmd_sub_off ;;
+            6) cmd_restart ;;
+            7) cmd_sni_tool ;;
+            8) cmd_switch_outbound ;;
             9) deploy_all ;;
-            10)
+            10) cmd_update_core ;;
+            11)
                 cmd_version
                 echo ""
                 local do_upd=""
                 prompt_read "是否立即从 GitHub 拉取并自更新 Nyx 脚本? [y/N]: " do_upd
                 [[ "${do_upd:-N}" =~ ^[Yy]$ ]] && cmd_self_update
                 ;;
-            11)
+            12)
                 local confirm=""
                 prompt_read "确认彻底卸载并清理所有配置与防火墙规则? [y/N]: " confirm
                 [[ "${confirm:-N}" =~ ^[Yy]$ ]] && cmd_uninstall
@@ -2836,6 +3539,7 @@ else
     case "$1" in
         install)     deploy_all ;;
         menu)        show_management_menu ;;
+        qr)          cmd_qr ;;
         sni)         cmd_sni_tool ;;
         info)        [ -f "${WORK_DIR}/info.txt" ] && cat "${WORK_DIR}/info.txt" || echo -e "${RED}尚未部署，请先运行 nyx install${NC}" ;;
         status)      cmd_status ;;
@@ -2848,7 +3552,7 @@ else
         uninstall)   cmd_uninstall ;;
         *)
             echo -e "Nyx v${NYX_VERSION} 用法:"
-            echo -e "  nyx {menu|install|sni|info|status|sub-on [分钟]|sub-off|restart|update|self-update|outbound|version|uninstall}"
+            echo -e "  nyx {menu|install|qr|sni|info|status|sub-on [分钟]|sub-off|restart|update|self-update|outbound|version|uninstall}"
             exit 1
             ;;
     esac
