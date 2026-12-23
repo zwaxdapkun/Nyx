@@ -29,7 +29,7 @@ NYX_VERSION="1.0.2"
 NYX_BUILD_DATE="2026-12-22"
 NYX_CHANNEL="stable"
 # 【上传到你的 GitHub 仓库后，请将下方链接修改为你的仓库 Raw 地址】
-REPO_RAW_URL="https://raw.githubusercontent.com/YOUR_GITHUB_USER/Nyx/main/nyx.sh"
+REPO_RAW_URL="https://raw.githubusercontent.com/zwaxdapkun/Nyx/main/nyx.sh"
 
 # 全局路径规范（100% 统一为 Nyx 命名空间）
 WORK_DIR="/opt/nyx"
