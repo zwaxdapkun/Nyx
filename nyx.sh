@@ -2,17 +2,17 @@
 # ==============================================================================
 #  _   _
 # | \ | |_   ___  __
-# |  \| | | | \ \/ /   Nyx - 模块化按需代理部署与隐蔽运维套件
-# | |\  | |_| |>  <    轻量克制 · 协议自选 · 反指纹加固 · 全端兼容
+# |  \| | | | \ \/ /   Nyx - 模块化代理部署套件
+# | |\  | |_| |>  <    轻量克制 · 协议自选 · 反指纹加固 · 主流客户端兼容
 # |_| \_|\__, /_/\_\
 #        |___/
 # ==============================================================================
-# 适用环境：普通 Linux VPS / NAT VPS | 常规跨境线路深度优化
+# 适用环境：普通 Linux VPS / NAT VPS | 常规线路优化
 # 核心特性：
 #   1. 纯单核极简按需组装（Sing-box 1.12+），提供 4 套场景方案 + 10 协议自由多选
-#   2. 单 Argo 隧道三路径复用（VMess-WS + VLESS-WS + Trojan-WS），全平台零门槛兜底
+#   2. 单 Argo 隧道三路径复用（VMess-WS + VLESS-WS + Trojan-WS），全平台兜底路径
 #   3. 双 YAML 兼容订阅体系（clash.yaml 现代版 + clash-legacy.yaml 老客户端专用版）
-#   4. 自主反指纹与 SNI 智能引擎：
+#   4. 自主反指纹与 SNI 优选：
 #      - 全球 30 独立大站并发体检 + /24 同网段邻居扫描 + 自定义域名 4 重体检
 #      - 单机动态随机 AnyTLS padding_scheme + 标准 TCP 443 空闲优先分配
 #      - 零依赖纯 Python 终端二维码（免公网明文 HTTP 订阅即可安全扫码导入）
@@ -28,7 +28,6 @@ export PATH=$PATH:/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin
 NYX_VERSION="1.0.3"
 NYX_BUILD_DATE="2026-12-23"
 NYX_CHANNEL="stable"
-# 【上传到你的 GitHub 仓库后，请将下方链接修改为你的仓库 Raw 地址】
 REPO_RAW_URL="https://raw.githubusercontent.com/zwaxdapkun/Nyx/main/nyx.sh"
 
 # 全局路径规范（统一为 Nyx 命名空间）
@@ -800,7 +799,7 @@ cmd_qr() {
 }
 
 # ------------------------------------------------------------------------------
-# 自主设计的 Reality 伪装域名 (SNI) 智能优选与合规体检引擎（已剔除高频公共靶点）
+# Reality 伪装域名 (SNI) 优选（已剔除高频公共靶点）
 # ------------------------------------------------------------------------------
 write_sni_scanner() {
     mkdir -p "$WORK_DIR"
@@ -3490,7 +3489,7 @@ if flag("P_ARGO") and argo_domain:
       query-server-name: cloudflare-ech.com""" if enable_ech else ""
 
     for d, label in argo_targets:
-        # 1) VMess-WS (全平台终极兼容)
+        # 1) VMess-WS (兼容性最好)
         pnm = f"{node_tag}-VMess-{label}"
         vm_obj = {
             "v": "2",
