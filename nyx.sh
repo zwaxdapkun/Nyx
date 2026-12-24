@@ -1156,7 +1156,7 @@ run_sni_selector() {
     srv_ip=$(get_server_ip)
 
     while true; do
-        echo -e "\n${CYAN}--- Nyx Reality 伪装域名 (SNI) 智能优选 ---${NC}"
+        echo -e "\n${CYAN}--- Nyx Reality 伪装域名 (SNI) 优选 ---${NC}"
         echo -e "  ${GREEN}1.${NC} 全球高质独立大站并发体检优选 ${DIM}(推荐，3秒测出最低延迟 TLS1.3+H2+X25519 站点)${NC}"
         echo -e "  ${YELLOW}2.${NC} 本机同网段 /24 邻居扫描 ${DIM}(搜寻同机房冷门域名，默认不扫)${NC}"
         echo -e "     ${YELLOW}注意：扫描同网段邻居 IP 可能触发云厂商滥用投诉或封禁，仅在确认厂商政策允许时使用。${NC}"

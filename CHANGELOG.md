@@ -3,6 +3,27 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循语义化版本。
 
+## [Unreleased] - v1.0.4（未发布）
+
+主题：WARP 解锁与 IP 证书加密订阅补齐、实机问题清零、文档与社区。
+
+### 新增
+- WARP 路由层解锁（默认关）：指定域名经 Cloudflare WARP 出站、其余直连，
+  清单可用 `WARP_UNLOCK_DOMAINS` 自定义；注册失败降级全直连。
+- IP 证书加密订阅（默认关）：Let's Encrypt 短效 IP 证书（160 小时，
+  自动续期）为订阅提供 HTTPS；签发失败降级 HTTP 并警告，节点不受影响。
+- `nyx backup` / `nyx restore` 配置打包与恢复（完整性校验、拒绝路径穿越）。
+- 防火墙变更审计日志 `/etc/nyx/audit.log`，卸载时保留副本并在报告引用。
+- 服务自动拉起补齐（hy2-hop、mita drop-in）；`nyx status` 增加连接数概览。
+- README 常见问题 Q&A（折叠分组）、UPGRADE.md、CONTRIBUTING.md 与
+  Issue/PR 模板；措辞审计断言进 CI。
+
+### 修复
+- `nyx status` 中 inactive 重复打印。
+- 部署健康检查误报未选协议的残留 unit；部署时清理未选协议残留
+  （mita 包仅清理带 Nyx 安装标记的，防误删用户自有）。
+- /24 邻居扫描增加滥用投诉风险警告与二次确认（默认不扫）。
+
 ## [1.0.3] - 2026-12-23
 
 主题：可信线 + Hysteria2 补强——下载可验证、失败看得见、老用户升级零感知。
