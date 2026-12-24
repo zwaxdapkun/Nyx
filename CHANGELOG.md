@@ -3,7 +3,7 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循语义化版本。
 
-## [Unreleased] - v1.0.4（未发布）
+## [1.0.4] - 2026-12-24
 
 主题：WARP 解锁与 IP 证书加密订阅补齐、实机问题清零、文档与社区。
 
