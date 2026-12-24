@@ -1158,7 +1158,8 @@ run_sni_selector() {
     while true; do
         echo -e "\n${CYAN}--- Nyx Reality 伪装域名 (SNI) 智能优选 ---${NC}"
         echo -e "  ${GREEN}1.${NC} 全球高质独立大站并发体检优选 ${DIM}(推荐，3秒测出最低延迟 TLS1.3+H2+X25519 站点)${NC}"
-        echo -e "  ${YELLOW}2.${NC} 本机同网段 /24 隐蔽邻居扫描 ${DIM}(高阶隐蔽，搜寻同机房冷门域名，防撞车)${NC}"
+        echo -e "  ${YELLOW}2.${NC} 本机同网段 /24 邻居扫描 ${DIM}(搜寻同机房冷门域名，默认不扫)${NC}"
+        echo -e "     ${YELLOW}注意：扫描同网段邻居 IP 可能触发云厂商滥用投诉或封禁，仅在确认厂商政策允许时使用。${NC}"
         echo -e "  ${YELLOW}3.${NC} 手动输入自定义域名 ${DIM}(自动执行 4 重合规体检)${NC}"
         echo -e "  ${YELLOW}4.${NC} 直接使用默认域名 (${default_sni})"
         local sni_mode=""
@@ -1171,6 +1172,13 @@ run_sni_selector() {
                 python3 "${WORK_DIR}/sni_scanner.py" --mode curated --top 8 --out "$res_json"
                 ;;
             2)
+                echo -e "${YELLOW}警告：/24 邻居扫描会向同网段约 254 个 IP 发起连接探测，可能被云厂商判定为端口扫描并收到滥用投诉，严重时封禁实例。${NC}"
+                local scan_confirm=""
+                prompt_read "确认厂商政策允许并继续扫描? [y/N] (默认 N): " scan_confirm
+                if [[ ! "${scan_confirm:-N}" =~ ^[Yy]$ ]]; then
+                    echo -e "${DIM}已取消扫描，请改选其他方式。${NC}"
+                    continue
+                fi
                 if [ -z "$srv_ip" ]; then
                     echo -e "${RED}未检测到本机公网 IPv4，无法扫描 /24 网段，请改选方式 1。${NC}"
                     continue
@@ -1369,6 +1377,13 @@ manifest_get() {
     grep "^$1=" "${CONF_DIR}/install-manifest.env" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d '\r\n'
 }
 
+# 防火墙变更审计日志: 时间戳 + 操作 + 规则, 追加写入, 失败静默不阻断部署
+audit_log() {
+    mkdir -p "$CONF_DIR" 2>/dev/null || return 0
+    printf '%s %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z' 2>/dev/null)" "$*" >> "${CONF_DIR}/audit.log" 2>/dev/null || true
+    chmod 600 "${CONF_DIR}/audit.log" 2>/dev/null || true
+}
+
 NYX_SYSCTL_KEYS="net.core.default_qdisc net.ipv4.tcp_congestion_control net.ipv4.tcp_fastopen net.core.rmem_default net.core.wmem_default net.core.rmem_max net.core.wmem_max net.ipv4.tcp_rmem net.ipv4.tcp_wmem net.ipv4.udp_rmem_min net.ipv4.udp_wmem_min net.core.netdev_max_backlog net.core.somaxconn net.ipv4.tcp_max_syn_backlog net.ipv4.tcp_mtu_probing net.ipv4.tcp_slow_start_after_idle"
 
 snapshot_sysctl() {
@@ -1461,6 +1476,7 @@ open_firewall_port() {
 
     for p in "${protos[@]}"; do
         grep -qx "${port}/${p}" "${CONF_DIR}/opened_ports.list" || echo "${port}/${p}" >> "${CONF_DIR}/opened_ports.list"
+        audit_log "fw-open ${port}/${p}"
 
         if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
             ufw allow "${port}/${p}" >/dev/null 2>&1 || true
@@ -1481,6 +1497,7 @@ open_firewall_port() {
 close_firewall_port() {
     local port="$1"
     local p="$2"
+    audit_log "fw-close ${port}/${p}"
     if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
         ufw delete allow "${port}/${p}" >/dev/null 2>&1 || true
     fi
@@ -1510,6 +1527,7 @@ setup_hy2_port_hopping() {
     local target_p="$3"
     mkdir -p "$CONF_DIR"
     echo "${start_p}:${end_p}:${target_p}" > "${CONF_DIR}/hy2_hop.conf"
+    audit_log "fw-hop-open ${start_p}:${end_p}/udp -> ${target_p}"
 
     if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
         ufw allow "${start_p}:${end_p}/udp" >/dev/null 2>&1 || true
@@ -1547,6 +1565,8 @@ After=network-online.target
 Type=oneshot
 ExecStart=${WORK_DIR}/restore_hop.sh
 RemainAfterExit=yes
+Restart=on-failure
+RestartSec=3
 
 [Install]
 WantedBy=multi-user.target
@@ -1589,6 +1609,7 @@ rollback_hy2_port_hopping() {
                 done
             fi
         fi
+        audit_log "fw-hop-close ${start_p}:${end_p}/udp -> ${target_p}"
         rm -f "${CONF_DIR}/hy2_hop.conf" "${WORK_DIR}/restore_hop.sh"
     fi
 }
@@ -2278,13 +2299,28 @@ stop_sub_server() {
 # ------------------------------------------------------------------------------
 # 运维子命令实现
 # ------------------------------------------------------------------------------
+# 从 stdin 的 ss 输出中统计本地端口在给定清单内的已建立连接数 (纯函数, 供测试)
+count_established_for_ports() {
+    local ports="$*"
+    awk -v ports=" $ports " '
+        NR == 1 && $1 == "State" { next }
+        {
+            local_addr = $4
+            n = split(local_addr, parts, ":")
+            port = parts[n]
+            if (index(ports, " " port " ") > 0) c++
+        }
+        END { print c + 0 }'
+}
+
 cmd_status() {
     echo -e "${BRAND}╭─ Nyx v${NYX_VERSION} 运行状态${NC}"
     if has_systemd; then
         for u in nyx-singbox nyx-argo-router nyx-cloudflared nyx-snell nyx-sudoku nyx-sub nyx-hy2-hop mita; do
             if systemctl list-unit-files 2>/dev/null | grep -q "^${u}\.service"; then
                 local st
-                st=$(systemctl is-active "${u}.service" 2>/dev/null || echo "inactive")
+                st=$(systemctl is-active "${u}.service" 2>/dev/null) || true
+                [ -n "$st" ] || st="inactive"
                 if [ "$st" = "active" ]; then
                     echo -e "${DIM}│${NC}  ${GREEN}●${NC} ${u}.service : ${GREEN}${st}${NC}"
                 else
@@ -2302,6 +2338,12 @@ cmd_status() {
     fi
     if [ -f "${CONF_DIR}/opened_ports.list" ]; then
         echo -e "${DIM}│${NC}  ${CYAN}已放行端口:${NC} $(tr '\n' ' ' < "${CONF_DIR}/opened_ports.list")"
+        if command -v ss >/dev/null 2>&1; then
+            local conn_ports conn_count
+            conn_ports=$(cut -d/ -f1 "${CONF_DIR}/opened_ports.list" 2>/dev/null | sort -u | tr '\n' ' ')
+            conn_count=$(ss -tn state established 2>/dev/null | count_established_for_ports $conn_ports) || conn_count=""
+            [ -n "$conn_count" ] && echo -e "${DIM}│${NC}  ${CYAN}当前连接:${NC} TCP 已建立 ${conn_count} 条 (已放行端口)"
+        fi
     fi
     if [ -f "${CONF_DIR}/hy2_hop.conf" ]; then
         IFS=':' read -r sp ep tp < "${CONF_DIR}/hy2_hop.conf"
@@ -2348,6 +2390,88 @@ cmd_sub_on() {
 cmd_sub_off() {
     stop_sub_server
     echo -e "${GREEN}✔ 订阅服务已立即停止，且已撤回订阅端口的防火墙放行规则。${NC}"
+}
+
+# 配置备份: 打包 CONF_DIR (含凭证/端口/设置/标记/审计日志) + info.txt
+# 备份包含节点凭证, 文件权限 600, 请妥善保管, 不要公开分享
+cmd_backup() {
+    local dest="${1:-}"
+    if [ ! -d "$CONF_DIR" ] || [ ! -f "${CONF_DIR}/creds.env" ]; then
+        echo -e "${RED}未检测到已部署的配置 (${CONF_DIR}/creds.env 不存在), 无可备份内容。${NC}"
+        return 1
+    fi
+    local ts
+    ts=$(date '+%Y%m%d-%H%M%S')
+    if [ -z "$dest" ]; then
+        dest="/root/nyx-backup-${ts}.tar.gz"
+    elif [ -d "$dest" ]; then
+        dest="${dest%/}/nyx-backup-${ts}.tar.gz"
+    fi
+    local stage
+    stage=$(mktemp -d) || return 1
+    mkdir -p "${stage}/etc-nyx"
+    cp -a "${CONF_DIR}/." "${stage}/etc-nyx/" 2>/dev/null
+    [ -f "${WORK_DIR}/info.txt" ] && cp -a "${WORK_DIR}/info.txt" "${stage}/info.txt"
+    {
+        echo "NYX_BACKUP_VERSION=${NYX_VERSION}"
+        echo "NYX_BACKUP_TIME=$(date '+%Y-%m-%dT%H:%M:%S%z')"
+        echo "NYX_BACKUP_HOST=$(hostname 2>/dev/null)"
+    } > "${stage}/backup-meta.env"
+    if tar -czf "$dest" -C "$stage" . 2>/dev/null; then
+        chmod 600 "$dest" 2>/dev/null || true
+        rm -rf "$stage"
+        echo -e "${GREEN}✔ 配置备份完成: ${dest}${NC}"
+        echo -e "${DIM}含节点凭证与订阅 Token, 请妥善保管; 恢复: nyx restore ${dest}${NC}"
+        return 0
+    fi
+    rm -rf "$stage"
+    echo -e "${RED}备份失败: 无法写入 ${dest} (检查路径与磁盘空间)。${NC}"
+    return 1
+}
+
+# 从备份恢复配置: 先校验包完整性与条目安全性, 现有配置改名保留, 不自动重启
+cmd_restore() {
+    local src="${1:-}"
+    if [ -z "$src" ] || [ ! -f "$src" ]; then
+        echo -e "${RED}用法: nyx restore <备份文件.tar.gz>${NC}"
+        return 1
+    fi
+    local listing
+    if ! listing=$(tar -tzf "$src" 2>/dev/null); then
+        echo -e "${RED}备份包损坏或不是有效的 tar.gz, 已中止恢复。${NC}"
+        return 1
+    fi
+    if echo "$listing" | grep -qE '(^/|(^|/)\.\.(/|$))'; then
+        echo -e "${RED}备份包含不安全路径条目, 已中止恢复。${NC}"
+        return 1
+    fi
+    if ! echo "$listing" | grep -q 'etc-nyx/creds.env' || ! echo "$listing" | grep -q 'backup-meta.env'; then
+        echo -e "${RED}备份包缺少 etc-nyx/creds.env 或 backup-meta.env, 不是 Nyx 配置备份, 已中止。${NC}"
+        return 1
+    fi
+    local stage
+    stage=$(mktemp -d) || return 1
+    if ! tar -xzf "$src" -C "$stage" 2>/dev/null || [ ! -f "${stage}/etc-nyx/creds.env" ]; then
+        rm -rf "$stage"
+        echo -e "${RED}备份包解压失败, 已中止恢复, 现有配置未改动。${NC}"
+        return 1
+    fi
+    local ts
+    ts=$(date '+%Y%m%d-%H%M%S')
+    if [ -d "$CONF_DIR" ]; then
+        mv -f "$CONF_DIR" "${CONF_DIR}.pre-restore-${ts}"
+        echo -e "${DIM}现有配置已保留为 ${CONF_DIR}.pre-restore-${ts}${NC}"
+    fi
+    mkdir -p "$CONF_DIR" "$WORK_DIR"
+    cp -a "${stage}/etc-nyx/." "${CONF_DIR}/"
+    [ -f "${stage}/info.txt" ] && cp -a "${stage}/info.txt" "${WORK_DIR}/info.txt"
+    chmod 700 "$CONF_DIR" 2>/dev/null || true
+    chmod 600 "${CONF_DIR}"/*.env "${CONF_DIR}/audit.log" 2>/dev/null || true
+    [ -f "${WORK_DIR}/info.txt" ] && chmod 600 "${WORK_DIR}/info.txt"
+    rm -rf "$stage"
+    echo -e "${GREEN}✔ 配置已恢复到 ${CONF_DIR}。${NC}"
+    echo -e "${YELLOW}下一步: 运行 nyx install 并保留原端口与密钥重新部署 (二进制与服务按恢复的配置重建); 若本机服务仍在运行且仅恢复了设置, 可 nyx restart。${NC}"
+    return 0
 }
 
 cmd_restart() {
@@ -2523,6 +2647,17 @@ cmd_uninstall() {
     fi
 
     [ $warp_existed -eq 1 ] && cleaned="${cleaned}\n  - WARP 账户配置 (${CONF_DIR}/warp.env, 随配置目录删除; Cloudflare 侧免费账户无本地残留)"
+    if [ -f "${CONF_DIR}/audit.log" ]; then
+        local audit_copy="/root/nyx-audit-$(date '+%Y%m%d-%H%M%S').log"
+        if cp -a "${CONF_DIR}/audit.log" "$audit_copy" 2>/dev/null; then
+            chmod 600 "$audit_copy" 2>/dev/null || true
+            retained="${retained}\n  - 防火墙变更审计日志副本 ${audit_copy} (原 ${CONF_DIR}/audit.log 随配置目录删除, 副本供核对回滚, 可自行删除)"
+        else
+            retained="${retained}\n  - 防火墙变更审计日志 ${CONF_DIR}/audit.log 随配置目录删除 (副本保存失败)"
+        fi
+    fi
+    rm -f /etc/systemd/system/mita.service.d/nyx-restart.conf
+    rmdir /etc/systemd/system/mita.service.d 2>/dev/null || true
     rm -rf "$WORK_DIR" "$CONF_DIR" "$WEB_ROOT" "$SYSCTL_CONF" /etc/mita /var/run/mita /var/cache/mita "$BIN_LINK" "${BIN_LINK}.bak"
     sysctl --system >/dev/null 2>&1 || true
     cleaned="${cleaned}\n  - ${WORK_DIR} ${CONF_DIR} ${WEB_ROOT} ${SYSCTL_CONF} ${BIN_LINK}"
@@ -2541,6 +2676,60 @@ cmd_uninstall() {
     fi
     echo -e "${GREEN}✔ 卸载完成。${NC}"
     exit 0
+}
+
+# 本次所选协议对应的 systemd unit 清单 (健康检查只查这些, 不误报残留)
+expected_units() {
+    local units=""
+    if [ $(( ${P_REALITY_VISION:-0} + ${P_HY2:-0} + ${P_ARGO:-0} + ${P_TUIC:-0} + ${P_ANYTLS:-0} + ${P_REALITY_GRPC:-0} + ${P_SS:-0} )) -gt 0 ]; then
+        units="${units} nyx-singbox"
+    fi
+    [ "${P_ARGO:-0}" = "1" ] && units="${units} nyx-argo-router nyx-cloudflared"
+    [ "${P_SNELL:-0}" = "1" ] && units="${units} nyx-snell"
+    [ "${P_SUDOKU:-0}" = "1" ] && units="${units} nyx-sudoku"
+    [ "${P_MIERU:-0}" = "1" ] && units="${units} mita"
+    echo "${units# }"
+}
+
+# 部署时清理未选协议的残留: nyx-* unit 属 Nyx 命名空间可直接清;
+# mita 系统包仅当安装标记证明为 Nyx 安装时才卸载, 用户自有不动
+cleanup_unselected_residuals() {
+    local unit_dir="${NYX_SYSTEMD_DIR:-/etc/systemd/system}"
+    local cleaned=""
+    local pair flag unit
+    for pair in "P_SNELL:nyx-snell" "P_SUDOKU:nyx-sudoku" "P_ARGO:nyx-cloudflared" "P_ARGO:nyx-argo-router"; do
+        flag="${pair%%:*}"; unit="${pair##*:}"
+        if [ "${!flag:-0}" != "1" ] && [ -f "${unit_dir}/${unit}.service" ]; then
+            if has_systemd; then
+                systemctl stop "${unit}.service" >/dev/null 2>&1 || true
+                systemctl disable "${unit}.service" >/dev/null 2>&1 || true
+            fi
+            rm -f "${unit_dir}/${unit}.service"
+            cleaned="${cleaned} ${unit}"
+        fi
+    done
+    if [ "${P_MIERU:-0}" != "1" ]; then
+        rm -f "${unit_dir}/mita.service.d/nyx-restart.conf"
+        rmdir "${unit_dir}/mita.service.d" 2>/dev/null || true
+        if [ "$(manifest_get MITA_INSTALLED_BY_NYX)" = "1" ] \
+            && command -v dpkg >/dev/null 2>&1 && dpkg -s mita >/dev/null 2>&1; then
+            if has_systemd; then
+                systemctl stop mita >/dev/null 2>&1 || true
+                systemctl disable mita >/dev/null 2>&1 || true
+            fi
+            if dpkg -r mita >/dev/null 2>&1; then
+                manifest_set "MITA_INSTALLED_BY_NYX" "0"
+                cleaned="${cleaned} mita(系统包)"
+            else
+                echo -e "${YELLOW}警告：未选 Mieru 但 mita 系统包卸载失败, 可手动 dpkg -r mita。${NC}"
+            fi
+        fi
+    fi
+    if [ -n "$cleaned" ]; then
+        has_systemd && systemctl daemon-reload >/dev/null 2>&1 || true
+        echo -e "${DIM}已清理未选协议残留:${cleaned}${NC}"
+        audit_log "cleanup-residual${cleaned}"
+    fi
 }
 
 reset_protocol_flags() {
@@ -2879,6 +3068,8 @@ deploy_all() {
     [ $((P_REALITY_VISION + P_HY2 + P_ARGO + P_TUIC + P_ANYTLS + P_REALITY_GRPC + P_SS)) -gt 0 ] && need_singbox=1
     [ $((P_HY2 + P_TUIC + P_ANYTLS)) -gt 0 ] && need_cert=1
 
+    cleanup_unselected_residuals
+
     # 1. 按需下载核心二进制
     if [ $need_singbox -eq 1 ]; then
         show_progress 25 "正在下载 Sing-box v${PIN_SINGBOX_VER} 核心 (sha256 校验)..."
@@ -2927,6 +3118,7 @@ deploy_all() {
                     dpkg -i "${WORK_DIR}/tmp_mita/mita.deb" >/dev/null 2>&1 || true
                     if command -v mita >/dev/null 2>&1; then
                         mita_bin=$(command -v mita); mita_systemd=1
+                        manifest_set "MITA_INSTALLED_BY_NYX" "1"
                     fi
                 fi
                 if [ -z "$mita_bin" ]; then
@@ -3403,6 +3595,9 @@ EOF
 EOF
         chmod 600 "${WORK_DIR}/mieru.json"
         if [ $mita_systemd -eq 1 ]; then
+            # mita unit 由系统包提供, 用 drop-in 补自动拉起, 不改包内文件
+            mkdir -p /etc/systemd/system/mita.service.d
+            printf '[Service]\nRestart=on-failure\nRestartSec=3\n' > /etc/systemd/system/mita.service.d/nyx-restart.conf
             systemctl daemon-reload >/dev/null 2>&1 || true
             systemctl enable --now mita >/dev/null 2>&1 || systemctl restart mita >/dev/null 2>&1 || true
         else
@@ -4076,7 +4271,7 @@ ${legacy_block}
 
 ============================ 快捷运维管理 ============================
   输入 nyx 打开中文运维面板 | 输入 nyx qr 生成节点终端二维码 | 输入 nyx sub-off 立即关停订阅
-  CLI: nyx {menu|qr|sni|info|status|sub-on|sub-off|restart|update|self-update|outbound|version|install|uninstall}
+  CLI: nyx {menu|qr|sni|info|status|sub-on|sub-off|restart|update|self-update|outbound|backup [路径]|restore <文件>|version|install|uninstall}
 ========================================================================
 EOF
     chmod 600 "${WORK_DIR}/info.txt"
@@ -4087,13 +4282,11 @@ EOF
     if has_systemd; then
         sleep 2
         local u
-        for u in nyx-singbox nyx-argo-router nyx-cloudflared nyx-snell nyx-sudoku mita; do
-            if systemctl list-unit-files 2>/dev/null | grep -q "^${u}\.service"; then
-                if systemctl is-active --quiet "${u}.service"; then
-                    health_ok=$((health_ok + 1))
-                else
-                    health_fail="${health_fail} ${u}"
-                fi
+        for u in $(expected_units); do
+            if systemctl is-active --quiet "${u}.service"; then
+                health_ok=$((health_ok + 1))
+            else
+                health_fail="${health_fail} ${u}"
             fi
         done
     fi
@@ -4198,11 +4391,12 @@ show_management_menu() {
         echo ""
         echo -e "  ${BRAND}[ 系统维护 ]${NC}"
         echo -e "  ${YELLOW}10.${NC} 更新核心 (Sing-box / Argo)   ${YELLOW}11.${NC} 检查版本与在线自更新 Nyx"
+        echo -e "  ${YELLOW}13.${NC} 备份配置 (nyx backup)        ${YELLOW}14.${NC} 从备份恢复配置 (nyx restore)"
         echo -e "  ${RED}12.${NC} 彻底卸载并回滚规则（含清理报告）        ${DIM}0. 退出面板${NC}"
         print_divider
 
         local opt=""
-        prompt_read "  请选择操作 [0-12]: " opt
+        prompt_read "  请选择操作 [0-14]: " opt
         echo ""
         case "$opt" in
             1) [ -f "${WORK_DIR}/info.txt" ] && cat "${WORK_DIR}/info.txt" || echo -e "${RED}暂无部署信息${NC}" ;;
@@ -4221,6 +4415,12 @@ show_management_menu() {
                 local do_upd=""
                 prompt_read "是否立即从 GitHub 拉取并自更新 Nyx 脚本? [y/N]: " do_upd
                 [[ "${do_upd:-N}" =~ ^[Yy]$ ]] && cmd_self_update
+                ;;
+            13) cmd_backup ;;
+            14)
+                local restore_path=""
+                prompt_read "请输入备份文件路径: " restore_path
+                [ -n "$restore_path" ] && cmd_restore "$restore_path"
                 ;;
             12)
                 local confirm=""
@@ -4275,10 +4475,12 @@ else
         update)      cmd_update_core ;;
         self-update) cmd_self_update ;;
         outbound)    cmd_switch_outbound ;;
+        backup)      cmd_backup "${2:-}" ;;
+        restore)     cmd_restore "${2:-}" ;;
         uninstall)   cmd_uninstall ;;
         *)
             echo -e "Nyx v${NYX_VERSION} 用法:"
-            echo -e "  nyx {menu|install|qr|sni|info|status|sub-on [分钟]|sub-off|restart|update|self-update|outbound|version|uninstall}"
+            echo -e "  nyx {menu|install|qr|sni|info|status|sub-on [分钟]|sub-off|restart|update|self-update|outbound|backup [路径]|restore <文件>|version|uninstall}"
             exit 1
             ;;
     esac
