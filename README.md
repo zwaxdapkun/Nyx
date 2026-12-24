@@ -18,7 +18,7 @@
 [![Platform](https://img.shields.io/badge/OS-Debian%20%7C%20Ubuntu%20%7C%20CentOS%20%7C%20Alpine-10b981?style=flat-square)](#)
 [![Arch](https://img.shields.io/badge/Arch-amd64%20%7C%20arm64%20%7C%20armv7%20%7C%20386-f59e0b?style=flat-square)](#)
 
-[快速开始](#-快速开始) · [系统架构](#-系统架构) · [协议与客户端兼容](#-协议与客户端兼容矩阵) · [运维面板与命令](#-运维命令与管理面板) · [常见问题](#-常见问题-qa) · [更新日志](#-版本迭代记录)
+[快速开始](#-快速开始) · [系统架构](#-系统架构) · [协议与客户端兼容](#-协议与客户端兼容矩阵) · [运维面板与命令](#-运维命令与管理面板) · [常见问题](#-常见问题-qa) · [更新日志](#-版本迭代记录) · [English Version](README.en.md)
 
 </div>
 
