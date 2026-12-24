@@ -29,6 +29,9 @@ bash tests/test_warp.sh || fail=1
 echo "== ip cert https sub =="
 bash tests/test_ipcert.sh || fail=1
 
+echo "== stage2 cleanup/enhance =="
+bash tests/test_stage2.sh || fail=1
+
 echo "== config generation =="
 python3 tests/test_config_gen.py || fail=1
 
