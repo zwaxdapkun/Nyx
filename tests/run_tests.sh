@@ -35,6 +35,9 @@ bash tests/test_stage2.sh || fail=1
 echo "== preflight / bbr =="
 bash tests/test_preflight.sh || fail=1
 
+echo "== ipv6 completeness =="
+bash tests/test_ipv6.sh || fail=1
+
 echo "== wording audit =="
 bash tests/test_wording.sh || fail=1
 
