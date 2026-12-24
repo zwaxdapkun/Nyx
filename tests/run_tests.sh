@@ -32,6 +32,9 @@ bash tests/test_ipcert.sh || fail=1
 echo "== stage2 cleanup/enhance =="
 bash tests/test_stage2.sh || fail=1
 
+echo "== preflight / bbr =="
+bash tests/test_preflight.sh || fail=1
+
 echo "== wording audit =="
 bash tests/test_wording.sh || fail=1
 
