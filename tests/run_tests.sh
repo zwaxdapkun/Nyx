@@ -23,6 +23,10 @@ bash tests/test_supply_chain.sh || fail=1
 echo "== m2 uninstall/failure-visibility =="
 bash tests/test_m2_uninstall.sh || fail=1
 
+echo "== warp unlock =="
+bash tests/test_warp.sh || fail=1
+
+
 echo "== config generation =="
 python3 tests/test_config_gen.py || fail=1
 
