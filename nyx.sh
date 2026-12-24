@@ -75,6 +75,7 @@ KEEP_CREDS="${KEEP_CREDS:-}"               # 1 | 0
 SUB_HTTPS="${SUB_HTTPS:-}"                 # 1 | 0 IP 证书加密订阅 (空=沿用现状态, 默认 0)
 WARP_UNLOCK="${WARP_UNLOCK:-}"             # 1 | 0 WARP 路由解锁 (空=沿用现状态, 默认 0)
 WARP_UNLOCK_DOMAINS="${WARP_UNLOCK_DOMAINS:-}" # 逗号分隔域名后缀, 空=内置解锁清单
+NYX_SKIP_PREFLIGHT="${NYX_SKIP_PREFLIGHT:-0}" # 1=跳过部署前体检 (只读检测, 默认执行)
 
 # ------------------------------------------------------------------------------
 # 品牌横幅、分割线与基础工具
@@ -1411,12 +1412,107 @@ restore_sysctl() {
     return 0
 }
 
+# --- 部署前体检 (v1.0.5: 只读检测, 输出摘要与低配建议, 不阻断部署) ---
+# 检测路径可注入 (NYX_MEMINFO_FILE 等), 供 tests/ 以 fixture 覆盖各分支。
+preflight_mem_mb() {
+    # $1=meminfo 路径 (默认 /proc/meminfo); 输出总内存 MB, 读不到输出 0
+    local v
+    v=$(awk '/^MemTotal:/ {print int($2/1024); found=1; exit} END {if (!found) print 0}' \
+        "${1:-${NYX_MEMINFO_FILE:-/proc/meminfo}}" 2>/dev/null || true)
+    case "$v" in ''|*[!0-9]*) echo 0 ;; *) echo "$v" ;; esac
+}
+
+preflight_cpu_cores() {
+    # $1=cpuinfo 路径 (默认 /proc/cpuinfo); 输出核数, 读不到输出 0
+    local n
+    n=$(grep -c '^processor' "${1:-${NYX_CPUINFO_FILE:-/proc/cpuinfo}}" 2>/dev/null || true)
+    case "$n" in ''|*[!0-9]*) echo 0 ;; *) echo "$n" ;; esac
+}
+
+preflight_disk_mb() {
+    # $1=检测路径 (默认 /); 输出可用空间 MB, 读不到输出 0
+    local avail_kb
+    avail_kb=$(df -Pk "${1:-${NYX_DISK_PATH:-/}}" 2>/dev/null | awk 'NR==2 {print $4}')
+    case "$avail_kb" in ''|*[!0-9]*) echo 0 ;; *) echo $((avail_kb / 1024)) ;; esac
+}
+
+preflight_kernel_lt_4_9() {
+    # $1=内核版本串 (如 4.4.0-210-generic); <4.9 返回 0, 无法解析返回 1 (不误报)
+    local major minor rest
+    major="${1%%.*}"; rest="${1#*.}"; minor="${rest%%.*}"
+    minor="${minor%%[!0-9]*}"
+    case "$major" in ''|*[!0-9]*) return 1 ;; esac
+    case "$minor" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$major" -lt 4 ] && return 0
+    [ "$major" -eq 4 ] && [ "$minor" -lt 9 ] && return 0
+    return 1
+}
+
+preflight_advice() {
+    # 纯函数: $1=内存MB $2=磁盘可用MB $3=内核版本; 逐行输出建议, 无建议无输出
+    # 未知值 (0/空) 不触发对应建议, 避免误报
+    local mem_mb="$1" disk_mb="$2" kernel="$3"
+    case "$mem_mb" in ''|*[!0-9]*) mem_mb=0 ;; esac
+    case "$disk_mb" in ''|*[!0-9]*) disk_mb=0 ;; esac
+    if [ "$mem_mb" -gt 0 ] && [ "$mem_mb" -le 512 ]; then
+        echo "内存 ${mem_mb}MB (≤512MB): 建议选方案 A 纯 TCP 组合, 常驻占用较低"
+    fi
+    if [ "$disk_mb" -gt 0 ] && [ "$disk_mb" -lt 500 ]; then
+        echo "磁盘可用 ${disk_mb}MB (<500MB): 空间偏紧, 部署前建议清理日志与旧文件"
+    fi
+    if [ -n "$kernel" ] && preflight_kernel_lt_4_9 "$kernel"; then
+        echo "内核 ${kernel} (<4.9): BBR 不可用, 网络调优将跳过 BBR 项, 其余照常"
+    fi
+    return 0
+}
+
+preflight_check() {
+    # 只读体检: 一行摘要 + 低配建议; 任何检测失败只降级为未知, 不阻断部署
+    [ "${NYX_SKIP_PREFLIGHT:-0}" = "1" ] && return 0
+    local mem_mb cpu_cores disk_mb kernel advice
+    mem_mb=$(preflight_mem_mb)
+    cpu_cores=$(preflight_cpu_cores)
+    disk_mb=$(preflight_disk_mb)
+    kernel="${NYX_KERNEL_RELEASE:-$(uname -r 2>/dev/null || echo '')}"
+    echo -e "  ${CYAN}部署前体检:${NC} 内存 ${mem_mb:-0}MB · CPU ${cpu_cores:-0} 核 · 磁盘可用 ${disk_mb:-0}MB · 内核 ${kernel:-未知}"
+    advice=$(preflight_advice "$mem_mb" "$disk_mb" "$kernel")
+    if [ -n "$advice" ]; then
+        while IFS= read -r line; do
+            [ -n "$line" ] && echo -e "  ${YELLOW}提示:${NC} $line"
+        done <<EOF
+$advice
+EOF
+    fi
+    return 0
+}
+
+# --- BBR 支持检测 (v1.0.5: 不支持时跳过 BBR 项, 其余调优照常) ---
+bbr_supported() {
+    # $1=available_congestion_control 路径; 含 bbr 返回 0
+    local avail
+    avail=$(cat "${1:-${NYX_TCP_AVAIL_CC_FILE:-/proc/sys/net/ipv4/tcp_available_congestion_control}}" 2>/dev/null || echo "")
+    case " $avail " in *" bbr "*) return 0 ;; *) return 1 ;; esac
+}
+
+current_congestion_control() {
+    # 输出当前拥塞控制算法, 读不到输出空
+    cat "${NYX_TCP_CC_FILE:-/proc/sys/net/ipv4/tcp_congestion_control}" 2>/dev/null | tr -d ' \t\r\n'
+}
+
 optimize_network() {
     local enable_tfo="$1"
     show_progress 12 "正在应用常规 VPS 线路内核调优 (BBR+FQ+自适应缓冲+MTU探测)..."
 
     modprobe tcp_bbr >/dev/null 2>&1 || true
     ulimit -n 1048576 >/dev/null 2>&1 || true
+
+    # modprobe 后复查可用算法: 不含 bbr (旧内核/容器受限) 则跳过 BBR 项
+    local bbr_ok=0
+    if bbr_supported; then
+        bbr_ok=1
+    else
+        echo -e "\n  ${YELLOW}提示:${NC} 当前内核不支持 BBR, 已跳过 BBR 项, 其余网络调优照常应用"
+    fi
 
     local total_mem_mb
     total_mem_mb=$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo "2048")
@@ -1433,13 +1529,17 @@ optimize_network() {
     local tfo_val=0
     [ "$enable_tfo" = "1" ] && tfo_val=3
 
-    if [ -w /etc ] && [ -w /proc/sys ]; then
+    local cc_line=""
+    [ "$bbr_ok" = "1" ] && cc_line="net.ipv4.tcp_congestion_control = bbr"
+
+    # NYX_OPT_NET_FORCE=1 仅供 tests/ 在沙盒中走写入分支 (SYSCTL_CONF 指向临时文件)
+    if { [ -w /etc ] && [ -w /proc/sys ]; } || [ "${NYX_OPT_NET_FORCE:-0}" = "1" ]; then
         snapshot_sysctl
-        mkdir -p /etc/sysctl.d >/dev/null 2>&1
+        mkdir -p "$(dirname "$SYSCTL_CONF")" >/dev/null 2>&1
         cat > "$SYSCTL_CONF" <<EOF
 # === Nyx v${NYX_VERSION} Standard Linux VPS Average-Route & 4K Streaming Optimization ===
 net.core.default_qdisc = fq
-net.ipv4.tcp_congestion_control = bbr
+${cc_line}
 net.ipv4.tcp_fastopen = ${tfo_val}
 
 net.core.rmem_default = ${def_buf}
@@ -1459,6 +1559,17 @@ net.ipv4.tcp_mtu_probing = 1
 net.ipv4.tcp_slow_start_after_idle = 0
 EOF
         sysctl -p "$SYSCTL_CONF" >/dev/null 2>&1 || sysctl --system >/dev/null 2>&1
+
+        # 应用后校验实际生效算法并报告 (成功/降级), 不因校验失败阻断部署
+        local cur_cc
+        cur_cc=$(current_congestion_control)
+        if [ "$bbr_ok" = "1" ] && [ "$cur_cc" = "bbr" ]; then
+            echo -e "  ${GREEN}网络调优已应用:${NC} 当前拥塞控制 bbr (BBR 已生效)"
+        elif [ "$bbr_ok" = "1" ]; then
+            echo -e "  ${YELLOW}网络调优降级:${NC} BBR 未生效, 当前拥塞控制 ${cur_cc:-未知}, 其余调优已应用"
+        else
+            echo -e "  ${YELLOW}网络调优已应用 (无 BBR):${NC} 当前拥塞控制 ${cur_cc:-未知}"
+        fi
     fi
 }
 
@@ -3017,6 +3128,8 @@ interactive_wizard() {
 deploy_all() {
     local had_existing_creds=0
     [ -f "${CONF_DIR}/creds.env" ] && had_existing_creds=1
+    # 部署前体检 (只读, 低配建议供向导选方案参考; NYX_SKIP_PREFLIGHT=1 跳过)
+    preflight_check
     interactive_wizard
 
     clear
