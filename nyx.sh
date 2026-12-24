@@ -72,6 +72,7 @@ HY2_OBFS="${HY2_OBFS:-}"                   # 1 | 0 salamander 混淆 (空=沿用
 OUTBOUND_STRATEGY="${OUTBOUND_STRATEGY:-}" # prefer_ipv4 | prefer_ipv6 | ipv4_only
 SUB_TIMEOUT="${SUB_TIMEOUT:-}"             # 900 | 0
 KEEP_CREDS="${KEEP_CREDS:-}"               # 1 | 0
+SUB_HTTPS="${SUB_HTTPS:-}"                 # 1 | 0 IP 证书加密订阅 (空=沿用现状态, 默认 0)
 WARP_UNLOCK="${WARP_UNLOCK:-}"             # 1 | 0 WARP 路由解锁 (空=沿用现状态, 默认 0)
 WARP_UNLOCK_DOMAINS="${WARP_UNLOCK_DOMAINS:-}" # 逗号分隔域名后缀, 空=内置解锁清单
 
@@ -1922,6 +1923,96 @@ get_or_create_sub_token() {
 # ------------------------------------------------------------------------------
 # ACME 正式证书签发 (支持自动续期，失败优雅回退自签证书)
 # ------------------------------------------------------------------------------
+
+# --- IP 证书加密订阅助手 (v1.0.4) ---
+# Let's Encrypt shortlived IP 证书 (160 小时, HTTP-01 需 80 可达)。
+# 默认关; 任一步失败降级明文 HTTP + 强警告, 不影响节点。
+
+# 解析订阅 HTTPS 开关: 显式变量 > 已保存设置 > 默认关
+resolve_sub_https() {
+    if [ "$SUB_HTTPS" = "1" ] || [ "$SUB_HTTPS" = "0" ]; then
+        echo "$SUB_HTTPS"; return 0
+    fi
+    local saved
+    saved=$(nyx_setting_get "SUB_HTTPS_ENABLED")
+    if [ "$saved" = "1" ] || [ "$saved" = "0" ]; then
+        echo "$saved"; return 0
+    fi
+    echo "0"
+}
+
+# 确保 acme.sh 已安装 (校验下载, 与域名证书共用); $1=注册邮箱域名后缀
+ensure_acme() {
+    [ -x /root/.acme.sh/acme.sh ] && return 0
+    manifest_set "ACME_INSTALLED_BY_NYX" "1"
+    local acme_tar="${WORK_DIR}/acme.tar.gz"
+    mkdir -p "$WORK_DIR"
+    if download_verified "https://github.com/acmesh-official/acme.sh/archive/refs/tags/${PIN_ACME_VER}.tar.gz" \
+            "$acme_tar" "$(pinned_sha256 acme tarball)"; then
+        tar -xzf "$acme_tar" -C "$WORK_DIR" >/dev/null 2>&1 || true
+        if [ -x "${WORK_DIR}/acme.sh-${PIN_ACME_VER}/acme.sh" ]; then
+            (cd "${WORK_DIR}/acme.sh-${PIN_ACME_VER}" && ./acme.sh --install -m "admin@${1:-example.com}" >/dev/null 2>&1) || true
+        fi
+        rm -rf "${WORK_DIR}/acme.sh-${PIN_ACME_VER}" "$acme_tar"
+    fi
+    [ -x /root/.acme.sh/acme.sh ]
+}
+
+sub_ip_cert_file() { echo "${WORK_DIR}/cert/sub_ip.crt"; }
+sub_ip_key_file()  { echo "${WORK_DIR}/cert/sub_ip.key"; }
+
+# 证书文件存在且未过期 (留 12 小时余量) 返回 0
+sub_ip_cert_valid() {
+    local crt
+    crt=$(sub_ip_cert_file)
+    [ -s "$crt" ] && [ -s "$(sub_ip_key_file)" ] || return 1
+    openssl x509 -in "$crt" -noout -checkend 43200 >/dev/null 2>&1
+}
+
+# 当前订阅协议: https 仅当开关开且证书有效, 否则 http
+sub_scheme() {
+    if [ "$(resolve_sub_https)" = "1" ] && sub_ip_cert_valid; then
+        echo "https"
+    else
+        echo "http"
+    fi
+}
+
+# 为公网 IP 申请/续期 shortlived 证书; 成功 0, 失败 1 (调用方降级)
+# $1=公网 IPv4
+issue_ip_certificate() {
+    local ip="$1"
+    [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+    if sub_ip_cert_valid; then
+        local cert_ip
+        cert_ip=$(openssl x509 -in "$(sub_ip_cert_file)" -noout -ext subjectAltName 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)
+        [ "$cert_ip" = "$ip" ] && return 0
+    fi
+    # HTTP-01 需要 80 空闲; 被占用直接降级, 不抢占
+    if is_port_in_use 80; then
+        echo -e "  ${YELLOW}提示：80 端口已被占用, IP 证书申请跳过, 订阅降级明文 HTTP。${NC}"
+        return 1
+    fi
+    ensure_acme "example.com" || return 1
+    mkdir -p "${WORK_DIR}/cert"
+    manifest_set "IP_CERT_IP" "$ip"
+    open_firewall_port 80 "tcp"
+    /root/.acme.sh/acme.sh --set-default-ca --server letsencrypt >/dev/null 2>&1 || true
+    # shortlived profile: 有效期 160 小时; acme.sh 自带 cron 每日检查续期
+    if /root/.acme.sh/acme.sh --issue -d "$ip" --standalone \
+            --cert-profile shortlived --keylength ec-256 --force >/dev/null 2>&1; then
+        /root/.acme.sh/acme.sh --install-cert -d "$ip" --ecc \
+            --key-file "$(sub_ip_key_file)" \
+            --fullchain-file "$(sub_ip_cert_file)" \
+            --reloadcmd "systemctl restart nyx-sub 2>/dev/null || true" >/dev/null 2>&1 || true
+        if sub_ip_cert_valid; then
+            chmod 600 "$(sub_ip_key_file)"
+            return 0
+        fi
+    fi
+    return 1
+}
+
 issue_tls_certificate() {
     local mode="$1"
     local domain="$2"
@@ -1934,18 +2025,7 @@ issue_tls_certificate() {
     if [ "$mode" = "acme" ] && [ -n "$domain" ]; then
         show_progress 54 "正在为域名 ${domain} 申请 Let's Encrypt 正式证书..."
         manifest_set "ACME_DOMAIN" "$domain"
-        if [ ! -x /root/.acme.sh/acme.sh ]; then
-            manifest_set "ACME_INSTALLED_BY_NYX" "1"
-            local acme_tar="${WORK_DIR}/acme.tar.gz"
-            if download_verified "https://github.com/acmesh-official/acme.sh/archive/refs/tags/${PIN_ACME_VER}.tar.gz" \
-                    "$acme_tar" "$(pinned_sha256 acme tarball)"; then
-                tar -xzf "$acme_tar" -C "$WORK_DIR" >/dev/null 2>&1 || true
-                if [ -x "${WORK_DIR}/acme.sh-${PIN_ACME_VER}/acme.sh" ]; then
-                    (cd "${WORK_DIR}/acme.sh-${PIN_ACME_VER}" && ./acme.sh --install -m "admin@${domain}" >/dev/null 2>&1) || true
-                fi
-                rm -rf "${WORK_DIR}/acme.sh-${PIN_ACME_VER}" "$acme_tar"
-            fi
-        fi
+        ensure_acme "$domain" || true
         if [ -x /root/.acme.sh/acme.sh ]; then
             open_firewall_port 80 "tcp"
             /root/.acme.sh/acme.sh --set-default-ca --server letsencrypt >/dev/null 2>&1 || true
@@ -2044,6 +2124,7 @@ import argparse
 import http.server
 import os
 import socket
+import ssl
 import threading
 import time
 
@@ -2100,6 +2181,8 @@ def main():
     parser.add_argument("--root", required=True)
     parser.add_argument("--token", required=True)
     parser.add_argument("--timeout", type=int, default=900)
+    parser.add_argument("--cert", default="")
+    parser.add_argument("--key", default="")
     args = parser.parse_args()
 
     handler = make_handler(args.root, args.token)
@@ -2108,6 +2191,12 @@ def main():
     except Exception:
         http.server.ThreadingHTTPServer.allow_reuse_address = True
         server = http.server.ThreadingHTTPServer(("0.0.0.0", args.port), handler)
+
+    if args.cert and args.key and os.path.isfile(args.cert) and os.path.isfile(args.key):
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.load_cert_chain(args.cert, args.key)
+        server.socket = ctx.wrap_socket(server.socket, server_side=True)
 
     if args.timeout > 0:
         def auto_stop():
@@ -2135,11 +2224,17 @@ start_sub_server() {
     open_firewall_port "$sub_port" "tcp"
     write_sub_server_script
 
+    local tls_args=""
+    if [ "$(sub_scheme)" = "https" ]; then
+        tls_args="--cert $(sub_ip_cert_file) --key $(sub_ip_key_file)"
+    fi
+
     if has_systemd && [ "$timeout_sec" -eq 0 ]; then
         create_systemd_service "nyx-sub" "Nyx Subscription Server" \
-            "/usr/bin/python3 ${WORK_DIR}/sub_server.py --port ${sub_port} --root ${WEB_ROOT} --token ${sub_token} --timeout 0"
+            "/usr/bin/python3 ${WORK_DIR}/sub_server.py --port ${sub_port} --root ${WEB_ROOT} --token ${sub_token} --timeout 0 ${tls_args}"
     else
-        nohup python3 "${WORK_DIR}/sub_server.py" --port "${sub_port}" --root "${WEB_ROOT}" --token "${sub_token}" --timeout "${timeout_sec}" >/dev/null 2>&1 &
+        # shellcheck disable=SC2086
+        nohup python3 "${WORK_DIR}/sub_server.py" --port "${sub_port}" --root "${WEB_ROOT}" --token "${sub_token}" --timeout "${timeout_sec}" $tls_args >/dev/null 2>&1 &
         echo $! > "${WORK_DIR}/nyx-sub.pid"
         if [ "$timeout_sec" -gt 0 ]; then
             # 超时后自动撤回防火墙放行 (旧版仅关进程、规则残留)
@@ -2212,6 +2307,15 @@ cmd_status() {
         IFS=':' read -r sp ep tp < "${CONF_DIR}/hy2_hop.conf"
         echo -e "${DIM}│${NC}  ${CYAN}Hy2 端口跳跃:${NC} UDP ${sp}-${ep} -> ${tp}"
     fi
+    if [ "$(resolve_sub_https)" = "1" ]; then
+        if sub_ip_cert_valid; then
+            local exp
+            exp=$(openssl x509 -in "$(sub_ip_cert_file)" -noout -enddate 2>/dev/null | cut -d= -f2-)
+            echo -e "${DIM}│${NC}  ${CYAN}订阅 HTTPS:${NC} IP 证书有效 (到期 ${exp})"
+        else
+            echo -e "${DIM}│${NC}  ${YELLOW}订阅 HTTPS:${NC} 证书缺失/过期, 将降级明文 HTTP"
+        fi
+    fi
     if [ "$(nyx_setting_get WARP_UNLOCK_ENABLED)" = "1" ]; then
         echo -e "${DIM}│${NC}  ${CYAN}WARP 解锁:${NC} 已开启 (指定域名经 WARP 出站)"
     fi
@@ -2232,9 +2336,12 @@ cmd_sub_on() {
     sub_port=$(grep "^SUB_PORT=" "${CONF_DIR}/ports.env" | tail -n 1 | cut -d= -f2)
     sub_token=$(grep "^SUB_TOKEN=" "${CONF_DIR}/creds.env" | tail -n 1 | cut -d= -f2)
     timeout_sec=$((mins * 60))
+    if [ "$(resolve_sub_https)" = "1" ] && ! sub_ip_cert_valid; then
+        echo -e "${YELLOW}警告：IP 证书不存在或已过期, 本次订阅降级明文 HTTP。建议优先 nyx qr 扫码, 或重跑部署续期证书。${NC}"
+    fi
     start_sub_server "$sub_port" "$sub_token" "$timeout_sec"
-    echo -e "${GREEN}✔ 订阅服务已开启！端口: ${sub_port}，将在 ${mins} 分钟后自动关闭。${NC}"
-    grep -E "^http://|^clash://|^sub://" "${WORK_DIR}/info.txt" 2>/dev/null || true
+    echo -e "${GREEN}✔ 订阅服务已开启 ($(sub_scheme))！端口: ${sub_port}，将在 ${mins} 分钟后自动关闭。${NC}"
+    grep -E "^https?://|^clash://|^sub://" "${WORK_DIR}/info.txt" 2>/dev/null || true
     echo -e "${DIM}安全建议：导入完毕后请立即执行 nyx sub-off 关闭订阅端口。${NC}"
 }
 
@@ -2369,8 +2476,10 @@ cmd_uninstall() {
     # 先读安装标记 (删 CONF_DIR 前)
     local acme_by_nyx acme_domain deps_installed warp_existed=0
     [ -f "${CONF_DIR}/warp.env" ] && warp_existed=1
+    local ip_cert_ip
     acme_by_nyx=$(manifest_get "ACME_INSTALLED_BY_NYX")
     acme_domain=$(manifest_get "ACME_DOMAIN")
+    ip_cert_ip=$(manifest_get "IP_CERT_IP")
     deps_installed=$(manifest_get "DEPS_INSTALLED")
 
     stop_all_services
@@ -2397,9 +2506,10 @@ cmd_uninstall() {
             crontab -l 2>/dev/null | grep -v "acme.sh" | crontab - 2>/dev/null || true
             rm -rf /root/.acme.sh
             cleaned="${cleaned}\n  - acme.sh 本体、证书与续期 cron (Nyx 安装)"
-        elif [ -n "$acme_domain" ]; then
-            rm -rf "/root/.acme.sh/${acme_domain}" "/root/.acme.sh/${acme_domain}_ecc"
-            retained="${retained}\n  - 用户原有 acme.sh (已仅删除 Nyx 域名 ${acme_domain} 的证书目录)"
+        elif [ -n "$acme_domain" ] || [ -n "$ip_cert_ip" ]; then
+            [ -n "$acme_domain" ] && rm -rf "/root/.acme.sh/${acme_domain}" "/root/.acme.sh/${acme_domain}_ecc"
+            [ -n "$ip_cert_ip" ] && rm -rf "/root/.acme.sh/${ip_cert_ip}" "/root/.acme.sh/${ip_cert_ip}_ecc"
+            retained="${retained}\n  - 用户原有 acme.sh (已仅删除 Nyx 域名/IP 证书目录, 续期条目随证书目录失效)"
         else
             retained="${retained}\n  - /root/.acme.sh (无 Nyx 安装标记, 未动)"
         fi
@@ -2695,6 +2805,21 @@ interactive_wizard() {
     local sub_mode=""
     prompt_read "请选择 [1-2] (默认 1): " sub_mode
     [ "${sub_mode:-1}" = "2" ] && SUB_TIMEOUT="0" || SUB_TIMEOUT="900"
+
+    if [ "$VPS_MODE" = "1" ]; then
+        local https_default https_in=""
+        https_default=$(resolve_sub_https)
+        if [ "$https_default" = "1" ]; then
+            prompt_read "是否开启 IP 证书加密订阅 (Let's Encrypt 短效证书, 需 80 端口可达, 失败自动降级)? [Y/n] (默认 Y): " https_in
+            [[ "${https_in:-Y}" =~ ^[Nn]$ ]] && SUB_HTTPS="0" || SUB_HTTPS="1"
+        else
+            prompt_read "是否开启 IP 证书加密订阅 (Let's Encrypt 短效证书, 需 80 端口可达, 失败自动降级)? [y/N] (默认 N): " https_in
+            [[ "${https_in:-N}" =~ ^[Yy]$ ]] && SUB_HTTPS="1" || SUB_HTTPS="0"
+        fi
+    else
+        echo -e "  ${DIM}提示：NAT 模式 80 端口通常不可达, IP 证书加密订阅已跳过, 请优先 nyx qr 扫码。${NC}"
+        SUB_HTTPS="0"
+    fi
 }
 
 # ------------------------------------------------------------------------------
@@ -3859,6 +3984,23 @@ PYEOF
         [ -f "${WORK_DIR}/${fname}" ] && cp -f "${WORK_DIR}/${fname}" "${WEB_ROOT}/${sub_token}/" 2>/dev/null || true
     done
 
+    # IP 证书加密订阅: 默认关; NAT/80 不可达/签发失败降级明文并强警告
+    local sub_https_active=0
+    if [ "$(resolve_sub_https)" = "1" ]; then
+        if [ "$VPS_MODE" = "2" ] || [ -z "$server_ip" ]; then
+            echo -e "  ${YELLOW}提示：NAT 模式或无公网 IPv4, IP 证书申请跳过, 订阅为明文 HTTP, 请优先 nyx qr 扫码。${NC}"
+            nyx_setting_set "SUB_HTTPS_ENABLED" "0"
+        elif issue_ip_certificate "$server_ip"; then
+            sub_https_active=1
+            nyx_setting_set "SUB_HTTPS_ENABLED" "1"
+        else
+            echo -e "  ${YELLOW}警告：IP 证书签发失败, 订阅降级明文 HTTP。导入后请立即 nyx sub-off, 或改用 nyx qr 扫码。${NC}"
+            nyx_setting_set "SUB_HTTPS_ENABLED" "0"
+        fi
+    else
+        nyx_setting_set "SUB_HTTPS_ENABLED" "0"
+    fi
+
     show_progress 97 "正在启动安全订阅服务..."
     start_sub_server "$sub_port" "$sub_token" "$SUB_TIMEOUT"
 
@@ -3867,9 +4009,11 @@ PYEOF
     elif [ -n "$server_ipv6" ]; then sub_host="[${server_ipv6}]"
     else sub_host="${argo_domain:-127.0.0.1}"; fi
 
-    local sub_url="http://${sub_host}:${sub_port}/${sub_token}/sub.txt"
-    local clash_url="http://${sub_host}:${sub_port}/${sub_token}/clash.yaml"
-    local clash_legacy_url="http://${sub_host}:${sub_port}/${sub_token}/clash-legacy.yaml"
+    local scheme="http"
+    [ $sub_https_active -eq 1 ] && scheme="https"
+    local sub_url="${scheme}://${sub_host}:${sub_port}/${sub_token}/sub.txt"
+    local clash_url="${scheme}://${sub_host}:${sub_port}/${sub_token}/clash.yaml"
+    local clash_legacy_url="${scheme}://${sub_host}:${sub_port}/${sub_token}/clash-legacy.yaml"
     local cert_desc="自签名证书 (${TLS_SNI})"
     [ $TLS_IS_OFFICIAL -eq 1 ] && cert_desc="ACME 正式证书 (${TLS_SNI}，已配置自动续期)"
     local hop_desc="未开启"
@@ -3882,6 +4026,11 @@ PYEOF
     [ "${warp_active:-0}" = "1" ] && warp_desc="已开启 (指定域名经 WARP 出站, 其余直连)"
     local sub_mode_desc="限时 15 分钟自动关闭 (建议导入后立刻执行 nyx sub-off)"
     [ "$SUB_TIMEOUT" -eq 0 ] && sub_mode_desc="长期常驻运行 (可用 nyx sub-off 随时关闭)"
+    if [ $sub_https_active -eq 1 ]; then
+        sub_mode_desc="${sub_mode_desc} | HTTPS (IP 证书, 自动续期)"
+    else
+        sub_mode_desc="${sub_mode_desc} | 明文 HTTP (优先 nyx qr 扫码)"
+    fi
 
     local legacy_block=""
     if [ "$legacy_generated" = "1" ]; then
