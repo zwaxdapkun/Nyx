@@ -11,7 +11,7 @@
 
 # Nyx
 
-**面向普通 Linux VPS 的零域名友好、纯单核极简、默认反指纹且全端兼容的代理部署与运维套件**
+**面向普通 Linux VPS 的零域名友好、纯单核极简、默认反指纹、主流客户端兼容的代理部署与运维套件**
 
 [![Version](https://img.shields.io/badge/Version-v1.0.3-7c3aed?style=flat-square)](https://github.com/zwaxdapkun/Nyx/releases)
 [![Core](https://img.shields.io/badge/Core-Sing--box%201.12%2B%20%7C%20Argo-0ea5e9?style=flat-square)](https://github.com/SagerNet/sing-box)
@@ -32,7 +32,7 @@
 
 * 🧩 **零域名开箱 + 有域名平滑进阶**：无需域名即可跑通纯 TCP 高稳直连与 Argo 三路径兜底；拥有自有域名时可无缝启用 ACME 正式证书与固定 Argo 隧道，无需更换整套架构。
 * 🧬 **默认反静态指纹加固**：摒弃“千机一面”的默认模板——每台服务器独立生成离散随机端口、随机凭证、随机隧道路径与**单机动态随机 AnyTLS 填充策略 (`padding_scheme`)**；自动剔除高频公共靶点 SNI，并在标准 `443` 端口空闲时优先提示复用。
-* 🕵️ **内置自主 SNI 智能优选引擎**：零外部脚本依赖，集成全球 30 独立大站并发测速、本机 `/24` 同网段冷门邻居扫描与自定义域名 4 重体检（TLS 1.3 / ALPN `h2` / `X25519` / 证书合规），支持不改端口与密钥的**无损热更换**。
+* 🕵️ **内置 SNI 优选**：零外部脚本依赖，集成全球 30 独立大站并发测速、本机 `/24` 同网段冷门邻居扫描与自定义域名 4 重体检（TLS 1.3 / ALPN `h2` / `X25519` / 证书合规），支持不改端口与密钥的**无损热更换**。
 * 📱 **双 YAML 兼容订阅 + 终端安全扫码**：同步输出 **`clash.yaml`**（现代全功能版）与 **`clash-legacy.yaml`**（自动剔除 AnyTLS/Mieru/Sudoku/ECH，解决旧版安卓 Clash Meta 导入即整份报错的痛点）；内置纯 Python 终端二维码（`nyx qr`），无需公网明文 HTTP 订阅即可直接扫码导入。
 * 🧹 **按需模块化与可验证卸载**：未勾选的协议不下载二进制、不放行端口、不拉起进程；原生适配 Sing-box 1.12+ 规范，全组件托管至 `systemd` 开机自启，卸载时按台账撤回防火墙与端口跳跃规则并逐条校验，输出三段式清理报告（已清理 / 保留项及原因 / 清理失败）。
 
@@ -52,7 +52,7 @@ flowchart LR
     subgraph Argo["单 Argo 隧道三路径复用"]
         CF["Cloudflare 边缘 / 优选域名"]
         AR["nyx-argo-router<br/>(本机路径分流器)"]
-        VM["VMess-WS (全端兼容)"]
+        VM["VMess-WS (兼容性最好)"]
         VL["VLESS-WS"]
         TR["Trojan-WS"]
     end
@@ -126,7 +126,7 @@ nyx                # 呼出分组式中文运维面板 (含顶部实时运行状
 nyx qr             # 生成单节点终端二维码 (纯 Python 零依赖，免明文 HTTP 安全扫码)
 nyx info           # 查看所有单节点链接、现代版与老客户端兼容版订阅地址
 nyx status         # 查看 Systemd 服务状态、已放行端口与端口跳跃规则
-nyx sni            # 启动 SNI 智能优选引擎并无损热更换 Reality 伪装域名 (双 YAML 联动)
+nyx sni            # 启动 SNI 优选并热更换 Reality 伪装域名 (双 YAML 联动)
 nyx sub-on [分钟]  # 临时开启订阅服务 (默认 15 分钟后自动关闭)
 nyx sub-off        # 立即关闭订阅服务并撤回订阅端口防火墙规则
 nyx restart        # 重启所有已启用的 Nyx 服务
