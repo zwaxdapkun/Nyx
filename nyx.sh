@@ -12,7 +12,7 @@
 #   1. 纯单核极简按需组装（Sing-box 1.12+），提供 4 套场景方案 + 10 协议自由多选
 #   2. 单 Argo 隧道三路径复用（VMess-WS + VLESS-WS + Trojan-WS），全平台兜底路径
 #   3. 双 YAML 兼容订阅体系（clash.yaml 现代版 + clash-legacy.yaml 老客户端专用版）
-#   4. 自主反指纹与 SNI 优选：
+#   4. 反指纹 与 SNI 优选：
 #      - 全球 30 独立大站并发体检 + /24 同网段邻居扫描 + 自定义域名 4 重体检
 #      - 单机动态随机 AnyTLS padding_scheme + 标准 TCP 443 空闲优先分配
 #      - 零依赖纯 Python 终端二维码（免公网明文 HTTP 订阅即可安全扫码导入）
@@ -84,7 +84,7 @@ print_banner() {
     echo -e "${BRAND}${BOLD}   _   _${NC}"
     echo -e "${BRAND}${BOLD}  | \\ | |_   ___  __${NC}     ${BOLD}Nyx Modular Proxy Suite${NC}"
     echo -e "${BRAND}${BOLD}  |  \\| | | | \\ \\/ /${NC}     ${CYAN}v${NYX_VERSION} (${NYX_CHANNEL})${NC} ${DIM}· Sing-box 1.12+ · ${NYX_BUILD_DATE}${NC}"
-    echo -e "${BRAND}${BOLD}  | |\\  | |_| |>  < ${NC}     ${DIM}普通 Linux VPS 轻量按需代理与隐蔽运维套件${NC}"
+    echo -e "${BRAND}${BOLD}  | |\\  | |_| |>  < ${NC}     ${DIM}普通 Linux VPS 轻量按需代理与运维套件${NC}"
     echo -e "${BRAND}${BOLD}  |_| \\_|\\__, /_/\\_\\${NC}"
     echo -e "${BRAND}${BOLD}         |___/${NC}"
     print_divider
