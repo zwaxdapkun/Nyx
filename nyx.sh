@@ -417,12 +417,85 @@ get_server_ip() {
     fi
 }
 
+# 可用公网 IPv6 字面量判定 (纯函数): 含冒号且非回环/链路本地/ULA
+is_usable_ipv6() {
+    case "$1" in
+        *:*)
+            case "$1" in
+                ::1|::|fe8*|fe9*|fea*|feb*|fc*|fd*|FE8*|FE9*|FEA*|FEB*|FC*|FD*) return 1 ;;
+                *) return 0 ;;
+            esac ;;
+        *) return 1 ;;
+    esac
+}
+
 get_server_ipv6() {
     local ip6=""
     ip6=$(curl -s6 --connect-timeout 4 https://api64.ipify.org 2>/dev/null | tr -d '\n\r ')
+    is_usable_ipv6 "$ip6" || ip6=""
     [ -z "$ip6" ] && ip6=$(curl -s6 --connect-timeout 4 https://ipv6.icanhazip.com 2>/dev/null | tr -d '\n\r ')
-    [ -z "$ip6" ] && ip6=$(ip -6 addr show scope global 2>/dev/null | grep inet6 | awk '{print $2}' | cut -d/ -f1 | head -n 1 | tr -d '\n\r ')
+    is_usable_ipv6 "$ip6" || ip6=""
+    if [ -z "$ip6" ]; then
+        local cand
+        for cand in $(ip -6 addr show scope global 2>/dev/null | grep inet6 | awk '{print $2}' | cut -d/ -f1); do
+            if is_usable_ipv6 "$cand"; then ip6="$cand"; break; fi
+        done
+    fi
     echo "$ip6"
+}
+
+# --- IPv6 完整性助手 (纯函数, 供部署/状态/测试共用) ---
+# 地址族代码: dual | v6only | v4only | none ($1=公网IPv4 $2=公网IPv6)
+addr_family_code() {
+    if [ -n "$1" ] && [ -n "$2" ]; then echo "dual"
+    elif [ -n "$2" ]; then echo "v6only"
+    elif [ -n "$1" ]; then echo "v4only"
+    else echo "none"; fi
+}
+
+addr_family_label() {
+    case "$(addr_family_code "$1" "$2")" in
+        dual)   echo "双栈 (IPv4 + IPv6)" ;;
+        v6only) echo "纯 IPv6 (无公网 IPv4)" ;;
+        v4only) echo "仅 IPv4 (无公网 IPv6)" ;;
+        *)      echo "未检测到公网地址" ;;
+    esac
+}
+
+# URL host 格式: IPv6 字面量加方括号, IPv4/域名原样, 已带括号不重复
+url_host_for_ip() {
+    case "$1" in
+        "") echo "" ;;
+        \[*\]) echo "$1" ;;
+        *:*) echo "[$1]" ;;
+        *) echo "$1" ;;
+    esac
+}
+
+# 出站策略与地址族对齐: 所选地址族不存在时自动切到可用族, 双栈原样
+# $1=策略 $2=公网IPv4 $3=公网IPv6
+normalize_outbound_strategy() {
+    local strat="${1:-prefer_ipv4}"
+    if [ -z "$2" ] && [ -n "$3" ]; then
+        case "$strat" in prefer_ipv4|ipv4_only) strat="prefer_ipv6" ;; esac
+    elif [ -n "$2" ] && [ -z "$3" ] && [ "$strat" = "prefer_ipv6" ]; then
+        strat="prefer_ipv4"
+    fi
+    echo "$strat"
+}
+
+# cloudflared edge 地址族: 无公网 IPv4 且有 IPv6 时走 6, 其余保持 4
+argo_edge_ip_version() {
+    if [ -z "$1" ] && [ -n "$2" ]; then echo "6"; else echo "4"; fi
+}
+
+# IP 证书订阅跳过原因 ($1=VPS_MODE $2=公网IPv4); 可申请时输出空
+sub_https_skip_reason() {
+    if [ "$1" = "2" ]; then
+        echo "NAT 模式 80 端口通常不可达"
+    elif [ -z "$2" ]; then
+        echo "无公网 IPv4 (IP 证书当前仅支持 IPv4)"
+    fi
 }
 
 # ------------------------------------------------------------------------------
@@ -2161,7 +2234,11 @@ issue_tls_certificate() {
         if [ -x /root/.acme.sh/acme.sh ]; then
             open_firewall_port 80 "tcp"
             /root/.acme.sh/acme.sh --set-default-ca --server letsencrypt >/dev/null 2>&1 || true
-            if /root/.acme.sh/acme.sh --issue -d "$domain" --standalone --keylength ec-256 --force >/dev/null 2>&1; then
+            # 纯 IPv6: standalone 校验服务须监听 IPv6, 且域名须有 AAAA 指向本机
+            local listen_flag=""
+            [ "${ADDR_FAMILY_CODE:-}" = "v6only" ] && listen_flag="--listen-v6"
+            # shellcheck disable=SC2086
+            if /root/.acme.sh/acme.sh --issue -d "$domain" --standalone $listen_flag --keylength ec-256 --force >/dev/null 2>&1; then
                 /root/.acme.sh/acme.sh --install-cert -d "$domain" --ecc \
                     --key-file "${WORK_DIR}/cert/tls.key" \
                     --fullchain-file "${WORK_DIR}/cert/tls.crt" \
@@ -2173,7 +2250,11 @@ issue_tls_certificate() {
                     return 0
                 fi
             fi
-            echo -e "\n${YELLOW}警告：域名 ${domain} 申请 ACME 证书失败（请检查解析与 80 端口），已自动回退至自签证书。${NC}"
+            if [ "${ADDR_FAMILY_CODE:-}" = "v6only" ]; then
+                echo -e "\n${YELLOW}警告：域名 ${domain} 申请 ACME 证书失败（纯 IPv6 需域名 AAAA 指向本机且 80 端口 IPv6 可达），已自动回退至自签证书。${NC}"
+            else
+                echo -e "\n${YELLOW}警告：域名 ${domain} 申请 ACME 证书失败（请检查解析与 80 端口），已自动回退至自签证书。${NC}"
+            fi
             sleep 1.5
         fi
     fi
@@ -2469,6 +2550,9 @@ cmd_status() {
             echo -e "${DIM}│${NC}  ${YELLOW}订阅 HTTPS:${NC} 证书缺失/过期, 将降级明文 HTTP"
         fi
     fi
+    local saved_family
+    saved_family=$(nyx_setting_get ADDR_FAMILY)
+    [ -n "$saved_family" ] && echo -e "${DIM}│${NC}  ${CYAN}地址族:${NC} ${saved_family}"
     if [ "$(nyx_setting_get WARP_UNLOCK_ENABLED)" = "1" ]; then
         echo -e "${DIM}│${NC}  ${CYAN}WARP 解锁:${NC} 已开启 (指定域名经 WARP 出站)"
     fi
@@ -2676,6 +2760,13 @@ cmd_switch_outbound() {
         3) strat="ipv4_only" ;;
         *) strat="prefer_ipv4" ;;
     esac
+    local sw_ip sw_ipv6 sw_norm
+    sw_ip=$(get_server_ip); sw_ipv6=$(get_server_ipv6)
+    sw_norm=$(normalize_outbound_strategy "$strat" "$sw_ip" "$sw_ipv6")
+    if [ "$sw_norm" != "$strat" ]; then
+        echo -e "${YELLOW}提示：本机为$(addr_family_label "$sw_ip" "$sw_ipv6")，出站策略 ${strat} 不可用，已自动调整为 ${sw_norm}。${NC}"
+        strat="$sw_norm"
+    fi
     cp -f "${WORK_DIR}/singbox.json" "${WORK_DIR}/singbox.json.bak"
     python3 - "${WORK_DIR}/singbox.json" "$strat" <<'PYEOF'
 import json, sys
@@ -3157,10 +3248,23 @@ deploy_all() {
     server_ip=$(get_server_ip)
     server_ipv6=$(get_server_ipv6)
 
+    ADDR_FAMILY_CODE=$(addr_family_code "$server_ip" "$server_ipv6")
+    nyx_setting_set "ADDR_FAMILY" "$(addr_family_label "$server_ip" "$server_ipv6")"
+    echo -e "  地址族: $(addr_family_label "$server_ip" "$server_ipv6")${server_ip:+ | IPv4=${server_ip}}${server_ipv6:+ | IPv6=${server_ipv6}}"
+    if [ "$ADDR_FAMILY_CODE" = "v6only" ]; then
+        echo -e "  ${YELLOW}提示：纯 IPv6 环境下直连节点仅 IPv6 客户端可达；Argo 隧道不受影响；IP 证书加密订阅将跳过 (仅支持 IPv4)，请优先 nyx qr 扫码。${NC}"
+    fi
+    local ob_norm
+    ob_norm=$(normalize_outbound_strategy "$OUTBOUND_STRATEGY" "$server_ip" "$server_ipv6")
+    if [ "$ob_norm" != "$OUTBOUND_STRATEGY" ]; then
+        echo -e "  ${YELLOW}提示：出站策略 ${OUTBOUND_STRATEGY} 与本机地址族不符，已自动调整为 ${ob_norm}。${NC}"
+        OUTBOUND_STRATEGY="$ob_norm"
+    fi
+
     local direct_host="" direct_yaml_host=""
     if [ "$VPS_MODE" = "2" ]; then
         if [ -n "$server_ipv6" ]; then
-            direct_host="[${server_ipv6}]"
+            direct_host="$(url_host_for_ip "$server_ipv6")"
             direct_yaml_host="$server_ipv6"
         else
             echo -e "\n${YELLOW}提示：NAT 模式下未检测到公网 IPv6，已自动关闭直连协议，仅部署 Argo 三路径隧道。${NC}"
@@ -3172,7 +3276,7 @@ deploy_all() {
             direct_host="$server_ip"
             direct_yaml_host="$server_ip"
         elif [ -n "$server_ipv6" ]; then
-            direct_host="[${server_ipv6}]"
+            direct_host="$(url_host_for_ip "$server_ipv6")"
             direct_yaml_host="$server_ipv6"
         fi
     fi
@@ -3802,8 +3906,8 @@ if __name__ == "__main__":
 EOF
         create_systemd_service "nyx-argo-router" "Nyx Argo Three-Path WS Router" "/usr/bin/python3 ${WORK_DIR}/argo_router.py" "nyx-singbox.service"
 
-        local ips=4
-        [ -z "$server_ip" ] && [ -n "$server_ipv6" ] && ips=6
+        local ips
+        ips=$(argo_edge_ip_version "$server_ip" "$server_ipv6")
 
         if [ -n "$ARGO_TOKEN" ] && [ -n "$ARGO_DOMAIN" ]; then
             argo_domain="$ARGO_DOMAIN"
@@ -3840,8 +3944,8 @@ EOF
 
     # 5. 生成完整客户端配置 (nodes.txt + 现代版 clash.yaml + 兼容版 clash-legacy.yaml + surge.conf)
     show_progress 92 "正在生成节点链接与双版本 Clash 订阅 (现代版 + 老客户端兼容版)..."
-    local ips_meta=4
-    [ -z "$server_ip" ] && [ -n "$server_ipv6" ] && ips_meta=6
+    local ips_meta
+    ips_meta=$(argo_edge_ip_version "$server_ip" "$server_ipv6")
     local isp node_tag
     isp=$(curl -${ips_meta} -s --connect-timeout 3 https://speed.cloudflare.com/meta 2>/dev/null | awk -F\" '{print $26"-"$18}' | sed -e 's/ /_/g' || true)
     node_tag=$(echo "$isp" | sed -e 's/_/%20/g' -e 's/,/%2C/g')
@@ -4295,8 +4399,10 @@ PYEOF
     # IP 证书加密订阅: 默认关; NAT/80 不可达/签发失败降级明文并强警告
     local sub_https_active=0
     if [ "$(resolve_sub_https)" = "1" ]; then
-        if [ "$VPS_MODE" = "2" ] || [ -z "$server_ip" ]; then
-            echo -e "  ${YELLOW}提示：NAT 模式或无公网 IPv4, IP 证书申请跳过, 订阅为明文 HTTP, 请优先 nyx qr 扫码。${NC}"
+        local https_skip
+        https_skip=$(sub_https_skip_reason "$VPS_MODE" "$server_ip")
+        if [ -n "$https_skip" ]; then
+            echo -e "  ${YELLOW}提示：${https_skip}, IP 证书加密订阅已跳过, 订阅为明文 HTTP, 请优先 nyx qr 扫码。${NC}"
             nyx_setting_set "SUB_HTTPS_ENABLED" "0"
         elif issue_ip_certificate "$server_ip"; then
             sub_https_active=1
@@ -4314,7 +4420,7 @@ PYEOF
 
     local sub_host=""
     if [ -n "$server_ip" ]; then sub_host="$server_ip"
-    elif [ -n "$server_ipv6" ]; then sub_host="[${server_ipv6}]"
+    elif [ -n "$server_ipv6" ]; then sub_host="$(url_host_for_ip "$server_ipv6")"
     else sub_host="${argo_domain:-127.0.0.1}"; fi
 
     local scheme="http"
@@ -4322,6 +4428,11 @@ PYEOF
     local sub_url="${scheme}://${sub_host}:${sub_port}/${sub_token}/sub.txt"
     local clash_url="${scheme}://${sub_host}:${sub_port}/${sub_token}/clash.yaml"
     local clash_legacy_url="${scheme}://${sub_host}:${sub_port}/${sub_token}/clash-legacy.yaml"
+    # 一键导入 URL 的 query 内 IPv6 方括号需百分号编码, 部分客户端不接受裸括号
+    local clash_import_url="$clash_url"
+    case "$sub_host" in
+        \[*\]) clash_import_url="${scheme}://%5B${server_ipv6}%5D:${sub_port}/${sub_token}/clash.yaml" ;;
+    esac
     local cert_desc="自签名证书 (${TLS_SNI})"
     [ $TLS_IS_OFFICIAL -eq 1 ] && cert_desc="ACME 正式证书 (${TLS_SNI}，已配置自动续期)"
     local hop_desc="未开启"
@@ -4352,6 +4463,7 @@ ${clash_legacy_url}"
 ============================ Nyx v${NYX_VERSION} 部署汇总 ============================
 [系统与网络配置]
   - 内核调优 : BBR + FQ + 自适应大缓冲 + MTU探测 | TFO=${ENABLE_TFO}
+  - 地址族   : $(addr_family_label "$server_ip" "$server_ipv6")${server_ip:+ | IPv4=${server_ip}}${server_ipv6:+ | IPv6=${server_ipv6}}
   - 出站策略 : ${OUTBOUND_STRATEGY} | ECH=${ech_desc}
   - 伪装域名 : Reality=${REALITY_SNI} | 证书=${cert_desc}
   - Argo模式 : ${argo_mode_desc}
@@ -4375,7 +4487,7 @@ ${sub_url}
 sub://${sub_url}
 
 3. Clash Verge Rev / 新版 CMFA (v2.11+) / FlClash 一键导入:
-clash://install-config?url=${clash_url}
+clash://install-config?url=${clash_import_url}
 
 4. Clash / Mihomo 现代全功能 YAML 直链:
 ${clash_url}
