@@ -57,8 +57,8 @@ has "$out" "内核 4.4.0" "summary kernel"
 has "$out" "方案 A" "summary carries low-mem advice"
 out=$(NYX_SKIP_PREFLIGHT=1 preflight_check); eq "$out" "" "NYX_SKIP_PREFLIGHT=1 skips silently"
 NYX_SKIP_PREFLIGHT=1 preflight_check; eq "$?" "0" "skip returns 0 (non-blocking)"
-grep -A6 '^deploy_all()' nyx.sh | grep -q 'preflight_check' \
-    && ok "deploy_all calls preflight early" || bad "deploy_all calls preflight early"
+grep -A30 '^interactive_wizard()' nyx.sh | grep -q 'preflight_check' \
+    && ok "wizard calls preflight (visible, not cleared)" || bad "wizard calls preflight (visible, not cleared)"
 
 echo "[bbr_supported]"
 printf 'reno cubic bbr\n' > "$TMP/avail-bbr"
@@ -102,6 +102,21 @@ grep -q '^net.ipv4.tcp_mtu_probing = 1$' "$TMP/sysctl.d/99-nyx-net.conf" \
     && ok "unsupported: mtu probing kept" || bad "unsupported: mtu probing kept"
 [ -f "$TMP/conf/sysctl-backup.env" ] && ok "sysctl snapshot still taken (uninstall restore intact)" \
     || bad "sysctl snapshot still taken"
+
+
+echo "[banner / preflight placement]"
+banner_out=$(print_banner)
+hasnt "$banner_out" '\033' "banner has no literal escape residue"
+# 体检必须在向导 clear+print_banner 之后打印, 选方案前看得见; deploy_all 不再提前打印
+wizard_body=$(sed -n '/^interactive_wizard()/,/^}/p' nyx.sh)
+clear_line=$(printf '%s\n' "$wizard_body" | grep -n '^    clear$' | head -1 | cut -d: -f1)
+pf_line=$(printf '%s\n' "$wizard_body" | grep -n 'preflight_check' | tail -1 | cut -d: -f1)
+[ -n "$clear_line" ] && [ -n "$pf_line" ] && [ "$pf_line" -gt "$clear_line" ] \
+    && ok "preflight printed after wizard clear+banner" || bad "preflight printed after wizard clear+banner"
+deploy_body=$(sed -n '/^deploy_all()/,/^    interactive_wizard/p' nyx.sh)
+hasnt "$deploy_body" "preflight_check" "deploy_all does not print preflight before wizard"
+pf_calls=$(grep -c '^        preflight_check$\|^    preflight_check$' nyx.sh)
+eq "$pf_calls" "2" "preflight called once per mode (auto + interactive)"
 
 echo "preflight assertions: pass=$PASS fail=$FAIL"
 [ "$FAIL" -eq 0 ]
