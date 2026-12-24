@@ -13,7 +13,7 @@
 
 **面向普通 Linux VPS 的零域名友好、纯单核极简、默认反指纹、主流客户端兼容的代理部署与运维套件**
 
-[![Version](https://img.shields.io/badge/Version-v1.0.3-7c3aed?style=flat-square)](https://github.com/zwaxdapkun/Nyx/releases)
+[![Version](https://img.shields.io/badge/Version-v1.0.4-7c3aed?style=flat-square)](https://github.com/zwaxdapkun/Nyx/releases)
 [![Core](https://img.shields.io/badge/Core-Sing--box%201.12%2B%20%7C%20Argo-0ea5e9?style=flat-square)](https://github.com/SagerNet/sing-box)
 [![Platform](https://img.shields.io/badge/OS-Debian%20%7C%20Ubuntu%20%7C%20CentOS%20%7C%20Alpine-10b981?style=flat-square)](#)
 [![Arch](https://img.shields.io/badge/Arch-amd64%20%7C%20arm64%20%7C%20armv7%20%7C%20386-f59e0b?style=flat-square)](#)
@@ -334,6 +334,13 @@ sysctl 参数按快照还原、Nyx 目录。保留并在报告明示：系统依
 ---
 
 ## 📋 版本迭代记录
+
+### `v1.0.4` (2026-12-24)
+* 🌐 **WARP 路由层解锁（默认关）**：指定域名经 Cloudflare WARP 出站、其余流量直连，清单可用 `WARP_UNLOCK_DOMAINS` 自定义；注册失败降级为全直连，部署不中止。
+* 🔐 **IP 证书加密订阅（默认关）**：Let's Encrypt 短效 IP 证书（160 小时、自动续期）为订阅提供 HTTPS；签发失败降级为 HTTP 并给出警告，节点不受影响。
+* 🧹 **实机问题清零**：修复 `nyx status` 中 inactive 重复打印；部署健康检查只核对本次所选协议，部署时清理未选协议残留（mita 包仅清理带 Nyx 安装标记的）。
+* 💾 **运维补强**：新增 `nyx backup` / `nyx restore`、防火墙变更审计日志 `/etc/nyx/audit.log`、服务自动拉起补齐，`nyx status` 增加连接数概览；/24 邻居扫描增加风险警告与二次确认（默认不扫）。
+* 📚 **文档与社区**：README 新增折叠式常见问题 Q&A，新增 UPGRADE.md、CONTRIBUTING.md 与 Issue/PR 模板；措辞审计断言接入 CI。
 
 ### `v1.0.3` (2026-12-23)
 * 🔐 **供应链校验**：全部组件版本锁定 + sha256 校验下载，`nyx update` 先校验后替换带回滚，`nyx self-update` 改走 Release + SHA256SUMS 并拒绝降级；告别追踪 latest 与 `curl | sh`。
