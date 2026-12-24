@@ -13,7 +13,7 @@
 
 **面向普通 Linux VPS 的零域名友好、纯单核极简、默认反指纹、主流客户端兼容的代理部署与运维套件**
 
-[![Version](https://img.shields.io/badge/Version-v1.0.4-7c3aed?style=flat-square)](https://github.com/zwaxdapkun/Nyx/releases)
+[![Version](https://img.shields.io/badge/Version-v1.0.5-7c3aed?style=flat-square)](https://github.com/zwaxdapkun/Nyx/releases)
 [![Core](https://img.shields.io/badge/Core-Sing--box%201.12%2B%20%7C%20Argo-0ea5e9?style=flat-square)](https://github.com/SagerNet/sing-box)
 [![Platform](https://img.shields.io/badge/OS-Debian%20%7C%20Ubuntu%20%7C%20CentOS%20%7C%20Alpine-10b981?style=flat-square)](#)
 [![Arch](https://img.shields.io/badge/Arch-amd64%20%7C%20arm64%20%7C%20armv7%20%7C%20386-f59e0b?style=flat-square)](#)
@@ -334,6 +334,12 @@ sysctl 参数按快照还原、Nyx 目录。保留并在报告明示：系统依
 ---
 
 ## 📋 版本迭代记录
+
+### `v1.0.5` (2026-12-24)
+* 🌍 **英文文档**：新增独立英文版 README.en.md（顶部语言切换），讲清核心特色与主要操作步骤；交互面板仍为中文界面，文档中已注明。
+* 🩺 **部署前体检**：安装向导清屏后打印内存/CPU/磁盘/内核一行摘要，低配给出方案建议；只读检测、不阻断部署，`NYX_SKIP_PREFLIGHT=1` 可跳过。
+* 🚀 **BBR 支持检测**：调优前检测内核是否支持 BBR，不支持时明示跳过该项、其余调优照常；应用后报告生效或降级，高延迟线路下拥塞控制更稳。
+* 🌐 **IPv6 完整性**：纯 IPv6 场景下出站策略自动切到可用地址族并提示，订阅一键导入补 v6 方括号编码，域名证书支持 `--listen-v6`，IP 证书跳过原因区分 NAT 与无 IPv4；双栈行为不变。
 
 ### `v1.0.4` (2026-12-24)
 * 🌐 **WARP 路由层解锁（默认关）**：指定域名经 Cloudflare WARP 出站、其余流量直连，清单可用 `WARP_UNLOCK_DOMAINS` 自定义；注册失败降级为全直连，部署不中止。
