@@ -18,7 +18,7 @@
 [![Platform](https://img.shields.io/badge/OS-Debian%20%7C%20Ubuntu%20%7C%20CentOS%20%7C%20Alpine-10b981?style=flat-square)](#)
 [![Arch](https://img.shields.io/badge/Arch-amd64%20%7C%20arm64%20%7C%20armv7%20%7C%20386-f59e0b?style=flat-square)](#)
 
-[快速开始](#-快速开始) · [系统架构](#-系统架构) · [协议与客户端兼容](#-协议与客户端兼容矩阵) · [运维面板与命令](#-运维命令与管理面板) · [更新日志](#-版本迭代记录)
+[快速开始](#-快速开始) · [系统架构](#-系统架构) · [协议与客户端兼容](#-协议与客户端兼容矩阵) · [运维面板与命令](#-运维命令与管理面板) · [常见问题](#-常见问题-qa) · [更新日志](#-版本迭代记录)
 
 </div>
 
@@ -35,6 +35,9 @@
 * 🕵️ **内置 SNI 优选**：零外部脚本依赖，集成全球 30 独立大站并发测速、本机 `/24` 同网段冷门邻居扫描与自定义域名 4 重体检（TLS 1.3 / ALPN `h2` / `X25519` / 证书合规），支持不改端口与密钥的**无损热更换**。
 * 📱 **双 YAML 兼容订阅 + 终端安全扫码**：同步输出 **`clash.yaml`**（现代全功能版）与 **`clash-legacy.yaml`**（自动剔除 AnyTLS/Mieru/Sudoku/ECH，解决旧版安卓 Clash Meta 导入即整份报错的痛点）；内置纯 Python 终端二维码（`nyx qr`），无需公网明文 HTTP 订阅即可直接扫码导入。
 * 🧹 **按需模块化与可验证卸载**：未勾选的协议不下载二进制、不放行端口、不拉起进程；原生适配 Sing-box 1.12+ 规范，全组件托管至 `systemd` 开机自启，卸载时按台账撤回防火墙与端口跳跃规则并逐条校验，输出三段式清理报告（已清理 / 保留项及原因 / 清理失败）。
+* 🌐 **WARP 路由解锁（可选，默认关）**：指定域名（流媒体/AI 服务等，清单可自定义）经 Cloudflare WARP 出站，其余流量直连；注册失败自动降级全直连，不影响节点可用性。
+* 🔒 **IP 证书加密订阅（可选，默认关）**：无域名也可为订阅启用 HTTPS（Let's Encrypt 短效 IP 证书，160 小时自动续期）；签发失败降级明文 HTTP 并强警告，节点不受影响。
+* 💾 **备份与审计**：`nyx backup` / `nyx restore` 打包恢复配置；防火墙变更记入 `/etc/nyx/audit.log`；服务异常退出自动拉起（`Restart=on-failure`）。
 
 ---
 
@@ -135,6 +138,8 @@ nyx self-update    # 从 GitHub Release 自更新 (SHA256SUMS 校验, 拒绝降�
 nyx outbound       # 一键切换出站优先级 (IPv4优先 / IPv6优先 / 仅IPv4，含校验回滚)
 nyx version        # 查看 Nyx 脚本版本、配置版本与核心组件版本
 nyx install        # 重新选择协议组合 (默认保留原端口与密钥)
+nyx backup [路径]  # 打包备份 /etc/nyx 配置与 info.txt (含凭证, 权限 600)
+nyx restore <文件> # 从备份包恢复配置 (校验完整性, 不自动重启)
 nyx uninstall      # 卸载并按台账回滚规则, 输出三段式清理报告
 ```
 
@@ -159,6 +164,9 @@ nyx uninstall      # 卸载并按台账回滚规则, 输出三段式清理报告
 | `ENABLE_TFO` | `0` / `1` | `0` | 是否启用 TCP Fast Open |
 | `OUTBOUND_STRATEGY` | `prefer_ipv4` / `prefer_ipv6` / `ipv4_only` | `prefer_ipv4` | Sing-box 出站 IP 优先级 |
 | `SUB_TIMEOUT` | `900` / `0` | `900` | 订阅服务自动关闭秒数（`0` 为常驻） |
+| `WARP_UNLOCK` | `1` / `0` | `0` | WARP 路由解锁开关（指定域名走 WARP，其余直连；失败降级直连） |
+| `WARP_UNLOCK_DOMAINS` | `netflix.com,openai.com` | 内置清单 | 逗号分隔的域名后缀，覆盖内置解锁清单 |
+| `SUB_HTTPS` | `1` / `0` | `0` | IP 证书加密订阅开关（需 80 端口可达；失败降级 HTTP 并警告） |
 | `KEEP_CREDS` | `1` / `0` | `1` | 重跑部署时是否保留历史端口、密钥与随机填充方案 |
 
 </details>
@@ -185,7 +193,143 @@ Nyx 以 root 运行，请在运行前自行审查脚本。v1.0.3 起：
 * **失败可见**：部署结尾逐服务健康检查，部分失败如实汇总并给出排查命令，不无条件报成功。
 * **订阅限时真关闭**：限时订阅到期自动撤回防火墙放行；仍建议导入后立即 `nyx sub-off`，或优先用 `nyx qr` 扫码。
 * **卸载范围透明**：按安装标记清理（acme.sh、sysctl 快照还原、防火墙台账校验），系统依赖包、云安全组、journal 日志与客户端配置不在清理范围，报告中逐项明示。
-* 漏洞报告见 [SECURITY.md](SECURITY.md)；完整变更见 [CHANGELOG.md](CHANGELOG.md)。
+* 漏洞报告见 [SECURITY.md](SECURITY.md)；完整变更见 [CHANGELOG.md](CHANGELOG.md)；旧版本升级见 [UPGRADE.md](UPGRADE.md)。
+
+---
+
+## ❓ 常见问题 Q&A
+
+<details>
+<summary><b>入门与选择</b></summary>
+
+### 没有域名能用吗？
+能。默认方案 A（Reality + Argo 三路径）零域名开箱。有域名可进阶启用
+ACME 正式证书与固定 Argo 隧道，不用换架构。
+
+### 方案 A/B/C/D 怎么选？
+- A（默认）：Reality + Argo 三路径，纯 TCP，兼容性最好，适合大多数线路。
+- B：A + AnyTLS，多一条随机填充 TCP 备线，适合想加强抗特征的用户。
+- C：Reality + AnyTLS + Hysteria2，无 Argo，适合 UDP 友好的线路。
+- D：10 协议自定义，适合明确知道自己要什么的进阶用户。
+
+### 支持哪些系统和架构？
+Debian / Ubuntu / CentOS / Alpine，amd64 / arm64 / armv7 / 386。
+注意 Mieru、Sudoku 上游仅提供 amd64/arm64 资产，其他架构选择它们会
+明确报错，不会安装未校验文件。
+
+### NAT 小鸡能用吗？
+能。直连协议需要转发端口与部署端口一致；Argo 路径不依赖入站端口，
+可作兜底。Hysteria2 跳跃区间在 NAT 机上通常不可用，建议关闭跳跃。
+
+</details>
+
+<details>
+<summary><b>客户端与订阅</b></summary>
+
+### 旧版安卓 Clash Meta 导入报错？
+用 `clash-legacy.yaml` 订阅。Nyx 会同步输出现代版与老客户端兼容版，
+兼容版自动剔除 AnyTLS/Mieru/Sudoku/ECH 等旧内核不识别的字段，
+避免整份订阅加载失败。
+
+### 订阅链接是明文 HTTP，安全吗？
+订阅路径含 32 位随机 Token，默认限时 15 分钟自动关闭并撤回防火墙
+放行。更推荐 `nyx qr` 终端扫码导入单节点，不经公网传输；
+用在线订阅导入后请立即 `nyx sub-off`。
+
+### 节点链接里的优选域名是什么？
+Argo 节点除隧道域名外还附带若干 Cloudflare 优选域名入口，作用是
+绕开隧道域名本身的 DNS 污染/劣化。流量仍经你的隧道，优选域名只作
+连接入口。介意第三方域名可只用隧道域名节点，删除优选节点即可。
+
+### 为什么 Argo 节点过段时间连不上了？
+临时隧道域名在 cloudflared 重启后会变化，旧订阅里的 Argo 节点随之
+失效。重新部署或更新订阅即可；想长期稳定请绑定自有域名用固定隧道。
+
+</details>
+
+<details>
+<summary><b>升级与运维</b></summary>
+
+### 如何从旧版本升级？
+见 [UPGRADE.md](UPGRADE.md)。要点：备份 → 下载新版脚本并校验
+SHA256SUMS → 替换 → 同方案 `nyx install` 保留端口与密钥。
+v1.0.3 之后可直接 `nyx self-update`。
+
+### 重装会丢端口和密钥吗？
+默认保留（`KEEP_CREDS=1`），客户端直连配置无需重新导入。
+Argo 临时隧道域名会变，需更新一次订阅。想轮换凭证时在向导选不保留。
+
+### 服务显示 active 但代理连不上？
+先 `nyx status` 确认服务与端口，再按升级指南同方案重装刷新配置与
+隧道，多数可恢复。仍不通多为 IP/端口被封或云安全组未放行，
+查安全组与 `journalctl -u nyx-singbox -n 30 --no-pager`。
+
+### `nyx update` 和 `nyx self-update` 有什么区别？
+`update` 更新核心组件（sing-box/cloudflared）到 Nyx 锁定的已校验
+版本，失败自动回滚；`self-update` 更新 Nyx 脚本本身，走 GitHub
+Release 并校验 SHA256SUMS，拒绝降级。
+
+### 为什么组件不是最新版？
+Nyx 锁定具体版本并内置 sha256 校验，优先保证可验证与兼容，
+不追踪 latest。组件升级随 Nyx 版本发布，变更见 CHANGELOG。
+
+### WARP 解锁是什么？开不开？
+可选功能，默认关。开启后清单内域名（Netflix、Disney+、OpenAI 等，
+可用 `WARP_UNLOCK_DOMAINS` 自定义）经 Cloudflare WARP 出站，
+其余流量仍从 VPS 直连。适合 VPS 出口 IP 被流媒体/AI 服务限制的场景；
+不需要就保持关闭。WARP 注册失败时自动降级全直连，节点照常可用。
+
+### IP 证书加密订阅是什么？和域名证书有什么区别？
+无域名时也能给订阅链接启用 HTTPS：Nyx 用 Let's Encrypt 短效 IP 证书
+（有效期 160 小时，自动续期）为订阅服务提供 TLS。需要 80 端口可达
+完成验证，NAT 机通常不可用、会自动跳过。签发或续期失败时降级为
+明文 HTTP 并给出警告，节点本身不受影响；仍建议导入后 `nyx sub-off`。
+
+### 如何备份和迁移到新 VPS？
+`nyx backup` 把 `/etc/nyx` 配置与 info.txt 打包（默认存 /root，
+含凭证、权限 600，请妥善保管）。新机装好 Nyx 后 `nyx restore <备份包>`
+恢复配置，再同方案 `nyx install` 保留端口密钥部署即可。
+
+### /24 邻居扫描有什么风险？
+SNI 优选中的 `/24` 同网段扫描会向邻居 IP 发起连接探测，
+可能触发云厂商滥用投诉。默认不扫描；向导中选中时会二次确认，
+不确定就不要开启，用内置大站测速或自定义域名即可。
+
+</details>
+
+<details>
+<summary><b>Hysteria2</b></summary>
+
+### 混淆（salamander）开不开？
+全新安装默认开，抗特征更强；v1.0.2 及以前存量升级默认保持关，
+旧客户端免重导。开启后 Hy2 节点需重新导入；极旧客户端不支持混淆
+时可在向导关闭。
+
+### 端口跳跃有什么用？为什么默认关？
+跳跃让客户端在一段 UDP 区间内轮换端口，抗 QoS/封锁。
+默认关是因为云安全组未放行区间时客户端会连不上；
+开启选 `auto` 每机随机生成宽 80 区间，记得同步放行安全组。
+
+</details>
+
+<details>
+<summary><b>卸载与安全</b></summary>
+
+### 卸载会清掉什么？保留什么？
+按安装标记清理：服务、防火墙规则（逐条校验）、acme.sh（Nyx 安装的）、
+sysctl 参数按快照还原、Nyx 目录。保留并在报告明示：系统依赖包、
+云安全组规则、journal 日志、客户端已导入配置。
+
+### 以 root 运行安全吗？
+任何 root 脚本都应先审查再运行。Nyx 的措施：组件版本锁定 + sha256
+校验、无 `curl | sh`、自更新只走 Release 校验、凭证文件 600 权限。
+信任模型详见 SECURITY.md。
+
+### 凭证泄露了怎么办？
+重跑 `nyx install` 并选择不保留密钥，全部凭证轮换，旧节点链接作废；
+客户端重新导入新订阅。不要把 `nyx info` 输出整段发到公开场合。
+
+</details>
 
 ---
 
@@ -214,7 +358,7 @@ Nyx 以 root 运行，请在运行前自行审查脚本。v1.0.3 起：
 
 ### `v1.0.0` (2026-12-21)
 * 🎉 **Nyx 首个正式发布版**：完成模块化架构重构与 `nyx` 全链路命名空间统一。
-* ✨ 新增 4 套场景化协议组合 + 10 协议自由多选部署向导与自主 SNI 优选引擎。
+* ✨ 新增 4 套场景化协议组合 + 10 协议自由多选部署向导与SNI 优选。
 * ✨ 新增语义化版本管理（`nyx version`）、安全自更新机制（`nyx self-update`）及防火墙台账回滚。
 
 </details>
