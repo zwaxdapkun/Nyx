@@ -25,7 +25,7 @@ export PATH=$PATH:/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin
 # ------------------------------------------------------------------------------
 # 版本与仓库元数据（每次迭代升级仅需递增 NYX_VERSION 与 NYX_BUILD_DATE）
 # ------------------------------------------------------------------------------
-NYX_VERSION="1.0.4"
+NYX_VERSION="1.0.5"
 NYX_BUILD_DATE="2026-12-24"
 NYX_CHANNEL="stable"
 REPO_RAW_URL="https://raw.githubusercontent.com/zwaxdapkun/Nyx/main/nyx.sh"
@@ -89,7 +89,7 @@ print_banner() {
     echo -e "${BRAND}${BOLD}  | \\ | |_   ___  __${NC}     ${BOLD}Nyx Modular Proxy Suite${NC}"
     echo -e "${BRAND}${BOLD}  |  \\| | | | \\ \\/ /${NC}     ${CYAN}v${NYX_VERSION} (${NYX_CHANNEL})${NC} ${DIM}· Sing-box 1.12+ · ${NYX_BUILD_DATE}${NC}"
     echo -e "${BRAND}${BOLD}  | |\\  | |_| |>  < ${NC}     ${DIM}普通 Linux VPS 轻量按需代理与运维套件${NC}"
-    echo -e "${BRAND}${BOLD}  |_| \\_|\\__, /_/\\_\\${NC}"
+    echo -e "${BRAND}${BOLD}  |_| \\_|\\__, /_/\\_${NC}"
     echo -e "${BRAND}${BOLD}         |___/${NC}"
     print_divider
 }
@@ -2984,6 +2984,7 @@ warn_modern_protocols() {
 # ------------------------------------------------------------------------------
 interactive_wizard() {
     if [ "$AUTO_MODE" = "1" ] || [ -n "$PROTOCOLS" ]; then
+        preflight_check
         VPS_MODE="${VPS_MODE:-1}"
         PROTOCOLS="${PROTOCOLS:-A}"
         apply_protocol_selection "$PROTOCOLS" || apply_protocol_selection "A"
@@ -3010,6 +3011,9 @@ interactive_wizard() {
 
     clear
     print_banner
+    # 部署前体检在清屏后打印, 确保选方案前看得见 (只读; NYX_SKIP_PREFLIGHT=1 跳过)
+    preflight_check
+    echo ""
 
     if [ -f "${CONF_DIR}/creds.env" ]; then
         local keep_in=""
@@ -3219,8 +3223,6 @@ interactive_wizard() {
 deploy_all() {
     local had_existing_creds=0
     [ -f "${CONF_DIR}/creds.env" ] && had_existing_creds=1
-    # 部署前体检 (只读, 低配建议供向导选方案参考; NYX_SKIP_PREFLIGHT=1 跳过)
-    preflight_check
     interactive_wizard
 
     clear
