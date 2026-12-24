@@ -72,6 +72,8 @@ HY2_OBFS="${HY2_OBFS:-}"                   # 1 | 0 salamander 混淆 (空=沿用
 OUTBOUND_STRATEGY="${OUTBOUND_STRATEGY:-}" # prefer_ipv4 | prefer_ipv6 | ipv4_only
 SUB_TIMEOUT="${SUB_TIMEOUT:-}"             # 900 | 0
 KEEP_CREDS="${KEEP_CREDS:-}"               # 1 | 0
+WARP_UNLOCK="${WARP_UNLOCK:-}"             # 1 | 0 WARP 路由解锁 (空=沿用现状态, 默认 0)
+WARP_UNLOCK_DOMAINS="${WARP_UNLOCK_DOMAINS:-}" # 逗号分隔域名后缀, 空=内置解锁清单
 
 # ------------------------------------------------------------------------------
 # 品牌横幅、分割线与基础工具
@@ -1762,6 +1764,123 @@ gen_random_hop_range() {
     echo "32000-32080"
 }
 
+
+# --- WARP 路由解锁助手 (v1.0.4) ---
+# 默认关; 开启时指定域名经 Cloudflare WARP (WireGuard endpoint) 出站, 其余直连。
+# 注册失败一律降级直连并警告, 不影响节点本身。
+
+WARP_DEFAULT_DOMAINS="netflix.com,nflxvideo.net,nflximg.net,nflxext.com,disneyplus.com,dssott.com,hulu.com,hbomax.com,max.com,chat.openai.com,openai.com,oaistatic.com,oaiusercontent.com,anthropic.com,claude.ai,gemini.google.com,generativelanguage.googleapis.com,spotify.com,scdn.co,bbc.co.uk,bbci.co.uk,abema.tv,abema.io,dazn.com,primevideo.com,amazonvideo.com,paramountplus.com,peacocktv.com,crunchyroll.com"
+
+# 解析 WARP 开关: 显式变量 > 已保存设置 > 默认关
+resolve_warp_unlock() {
+    if [ "$WARP_UNLOCK" = "1" ] || [ "$WARP_UNLOCK" = "0" ]; then
+        echo "$WARP_UNLOCK"; return 0
+    fi
+    local saved
+    saved=$(nyx_setting_get "WARP_UNLOCK_ENABLED")
+    if [ "$saved" = "1" ] || [ "$saved" = "0" ]; then
+        echo "$saved"; return 0
+    fi
+    echo "0"
+}
+
+# 解析 WARP 注册响应 JSON (stdin) 为 env 行; 字段不全返回 1
+warp_parse_reg() {
+    local input
+    input=$(cat)
+    WARP_REG_JSON="$input" python3 - <<'PYEOF'
+import base64, json, os, sys
+try:
+    d = json.loads(os.environ["WARP_REG_JSON"])
+    cfg = d["config"]
+    peer = cfg["peers"][0]
+    ep = peer["endpoint"]
+    host = ep.get("host") or "engage.cloudflareclient.com"
+    addrs = cfg["interface"]["addresses"]
+    reserved = list(base64.b64decode(cfg.get("client_id", "")))
+    if not peer.get("public_key") or not addrs.get("v4"):
+        raise ValueError("incomplete")
+    print(f"WARP_PEER_PUB={peer['public_key']}")
+    print(f"WARP_ENDPOINT_HOST={host}")
+    print("WARP_ENDPOINT_PORT=2408")
+    print(f"WARP_ADDR_V4={addrs['v4']}")
+    print(f"WARP_ADDR_V6={addrs.get('v6','')}")
+    print("WARP_RESERVED=" + ",".join(str(b) for b in reserved))
+except Exception:
+    sys.exit(1)
+PYEOF
+}
+
+# 生成 WireGuard 密钥对, 输出 "私钥 公钥" (优先 sing-box, 兜底 openssl X25519)
+warp_gen_keypair() {
+    if [ -x "${WORK_DIR}/sing-box" ]; then
+        local out priv pub
+        out=$("${WORK_DIR}/sing-box" generate wg-keypair 2>/dev/null || true)
+        priv=$(echo "$out" | awk '/PrivateKey:/ {print $2}')
+        pub=$(echo "$out" | awk '/PublicKey:/ {print $2}')
+        if [ -n "$priv" ] && [ -n "$pub" ]; then
+            echo "$priv $pub"; return 0
+        fi
+    fi
+    python3 - <<'PYEOF'
+import base64, os, subprocess, sys, tempfile
+# X25519 私钥钳制后经 openssl 导出公钥原始字节
+raw = bytearray(os.urandom(32))
+raw[0] &= 248; raw[31] &= 127; raw[31] |= 64
+# PKCS8 前缀 for X25519
+der = bytes.fromhex("302e020100300506032b656e04220420") + bytes(raw)
+with tempfile.NamedTemporaryFile(delete=False, suffix=".der") as f:
+    f.write(der); path = f.name
+try:
+    out = subprocess.run(["openssl", "pkey", "-inform", "DER", "-in", path,
+                          "-pubout", "-outform", "DER"],
+                         capture_output=True, check=True).stdout
+    pub = out[-32:]
+    print(base64.b64encode(bytes(raw)).decode(), base64.b64encode(pub).decode())
+except Exception:
+    sys.exit(1)
+finally:
+    os.unlink(path)
+PYEOF
+}
+
+# 确保 WARP 账户可用: 已有持久化配置直接复用, 否则注册免费账户。
+# 成功输出 0 并导出 WARP_* 变量; 失败返回 1 (调用方降级直连)。
+ensure_warp_account() {
+    local warp_file="${CONF_DIR}/warp.env"
+    if [ "${KEEP_CREDS:-1}" = "1" ] && [ -s "$warp_file" ]; then
+        # shellcheck disable=SC1090
+        . "$warp_file"
+        if [ -n "${WARP_PRIVATE_KEY:-}" ] && [ -n "${WARP_PEER_PUB:-}" ] && [ -n "${WARP_ADDR_V4:-}" ]; then
+            return 0
+        fi
+    fi
+    local keys priv pub
+    keys=$(warp_gen_keypair) || return 1
+    priv=$(echo "$keys" | awk '{print $1}')
+    pub=$(echo "$keys" | awk '{print $2}')
+    [ -n "$priv" ] && [ -n "$pub" ] || return 1
+    local tos resp parsed
+    tos=$(date -u +%Y-%m-%dT%H:%M:%S.000Z)
+    resp=$(curl -fsS --connect-timeout 10 --max-time 25 \
+        -X POST "https://api.cloudflareclient.com/v0a2158/reg" \
+        -H "CF-Client-Version: a-6.10-2158" \
+        -H "User-Agent: okhttp/3.12.1" \
+        -H "Content-Type: application/json" \
+        -d "{\"key\":\"${pub}\",\"install_id\":\"\",\"fcm_token\":\"\",\"tos\":\"${tos}\",\"model\":\"PC\",\"type\":\"Android\",\"locale\":\"en_US\"}" 2>/dev/null) || return 1
+    parsed=$(echo "$resp" | warp_parse_reg) || return 1
+    mkdir -p "$CONF_DIR"
+    {
+        echo "WARP_PRIVATE_KEY=${priv}"
+        echo "$parsed"
+    } > "${warp_file}.tmp"
+    mv -f "${warp_file}.tmp" "$warp_file"
+    chmod 600 "$warp_file"
+    # shellcheck disable=SC1090
+    . "$warp_file"
+    return 0
+}
+
 gen_random_anytls_padding() {
     python3 - <<'PYEOF'
 import json, random
@@ -2093,6 +2212,9 @@ cmd_status() {
         IFS=':' read -r sp ep tp < "${CONF_DIR}/hy2_hop.conf"
         echo -e "${DIM}│${NC}  ${CYAN}Hy2 端口跳跃:${NC} UDP ${sp}-${ep} -> ${tp}"
     fi
+    if [ "$(nyx_setting_get WARP_UNLOCK_ENABLED)" = "1" ]; then
+        echo -e "${DIM}│${NC}  ${CYAN}WARP 解锁:${NC} 已开启 (指定域名经 WARP 出站)"
+    fi
     echo -e "${DIM}╰──────────────────────────────────────────────────────────────────────${NC}"
 }
 
@@ -2245,7 +2367,8 @@ cmd_uninstall() {
     local cleaned="" retained="" failed=""
 
     # 先读安装标记 (删 CONF_DIR 前)
-    local acme_by_nyx acme_domain deps_installed
+    local acme_by_nyx acme_domain deps_installed warp_existed=0
+    [ -f "${CONF_DIR}/warp.env" ] && warp_existed=1
     acme_by_nyx=$(manifest_get "ACME_INSTALLED_BY_NYX")
     acme_domain=$(manifest_get "ACME_DOMAIN")
     deps_installed=$(manifest_get "DEPS_INSTALLED")
@@ -2289,6 +2412,7 @@ cmd_uninstall() {
         retained="${retained}\n  - 内核调优运行时参数无部署前快照, 将在重启后恢复系统默认"
     fi
 
+    [ $warp_existed -eq 1 ] && cleaned="${cleaned}\n  - WARP 账户配置 (${CONF_DIR}/warp.env, 随配置目录删除; Cloudflare 侧免费账户无本地残留)"
     rm -rf "$WORK_DIR" "$CONF_DIR" "$WEB_ROOT" "$SYSCTL_CONF" /etc/mita /var/run/mita /var/cache/mita "$BIN_LINK" "${BIN_LINK}.bak"
     sysctl --system >/dev/null 2>&1 || true
     cleaned="${cleaned}\n  - ${WORK_DIR} ${CONF_DIR} ${WEB_ROOT} ${SYSCTL_CONF} ${BIN_LINK}"
@@ -2379,7 +2503,7 @@ interactive_wizard() {
         OUTBOUND_STRATEGY="${OUTBOUND_STRATEGY:-prefer_ipv4}"
         SUB_TIMEOUT="${SUB_TIMEOUT:-900}"
         KEEP_CREDS="${KEEP_CREDS:-1}"
-        # HY2_HOP_RANGE / HY2_OBFS 未设置时在 deploy_all 按现状态解析
+        # HY2_HOP_RANGE / HY2_OBFS / WARP_UNLOCK 未设置时在 deploy_all 按现状态解析
         return 0
     fi
 
@@ -2553,6 +2677,16 @@ interactive_wizard() {
         3) OUTBOUND_STRATEGY="ipv4_only" ;;
         *) OUTBOUND_STRATEGY="prefer_ipv4" ;;
     esac
+
+    local warp_default warp_in=""
+    warp_default=$(resolve_warp_unlock)
+    if [ "$warp_default" = "1" ]; then
+        prompt_read "是否开启 WARP 路由解锁 (指定流媒体/AI 域名经 Cloudflare WARP 出站, 其余直连)? [Y/n] (默认 Y): " warp_in
+        [[ "${warp_in:-Y}" =~ ^[Nn]$ ]] && WARP_UNLOCK="0" || WARP_UNLOCK="1"
+    else
+        prompt_read "是否开启 WARP 路由解锁 (指定流媒体/AI 域名经 Cloudflare WARP 出站, 其余直连)? [y/N] (默认 N): " warp_in
+        [[ "${warp_in:-N}" =~ ^[Yy]$ ]] && WARP_UNLOCK="1" || WARP_UNLOCK="0"
+    fi
 
     # 5. 订阅服务安全策略
     echo -e "\n${BRAND}${BOLD}[步骤 5/5]${NC} ${BOLD}订阅链接托管安全策略${NC}"
@@ -2836,6 +2970,25 @@ deploy_all() {
         sub_port=$(alloc_port "SUB_PORT" 25000 55000)
     fi
 
+    # WARP 路由解锁: 默认关; 注册失败降级直连, 不中止部署
+    local warp_active=0
+    WARP_PRIVATE_KEY="" WARP_PEER_PUB="" WARP_ENDPOINT_HOST="" WARP_ENDPOINT_PORT=""
+    WARP_ADDR_V4="" WARP_ADDR_V6="" WARP_RESERVED=""
+    if [ "$(resolve_warp_unlock)" = "1" ]; then
+        if [ $need_singbox -eq 0 ]; then
+            echo -e "  ${YELLOW}提示：未选择 sing-box 协议, WARP 路由解锁无出站可挂, 已跳过。${NC}"
+        elif ensure_warp_account; then
+            warp_active=1
+            nyx_setting_set "WARP_UNLOCK_ENABLED" "1"
+        else
+            echo -e "  ${YELLOW}警告：WARP 账户注册失败, 已降级为全部直连 (节点不受影响, 可稍后重跑部署重试)。${NC}"
+            nyx_setting_set "WARP_UNLOCK_ENABLED" "0"
+        fi
+    else
+        nyx_setting_set "WARP_UNLOCK_ENABLED" "0"
+    fi
+    local warp_domains="${WARP_UNLOCK_DOMAINS:-$WARP_DEFAULT_DOMAINS}"
+
     # 3. 安全生成并校验 Sing-box 1.12+ 配置
     if [ $need_singbox -eq 1 ]; then
         show_progress 64 "正在生成并校验 Sing-box 按需配置..."
@@ -2845,6 +2998,8 @@ deploy_all() {
         export urlpath_vl urlpath_vm urlpath_tr grpc_service REALITY_SNI TLS_SNI reality_priv reality_sid
         export pass_anytls pass_hy2 pass_tuic pass_ss ss_method anytls_padding_json WORK_DIR OUTBOUND_STRATEGY
         export hy2_obfs_active pass_hy2_obfs
+        export warp_active warp_domains WARP_PRIVATE_KEY WARP_PEER_PUB WARP_ENDPOINT_HOST
+        export WARP_ENDPOINT_PORT WARP_ADDR_V4 WARP_ADDR_V6 WARP_RESERVED
 
         python3 - <<'PYEOF'
 import json, os
@@ -3014,6 +3169,37 @@ if flag("P_SS"):
         "password": os.environ["pass_ss"]
     })
 
+endpoints = []
+route_rules = []
+if flag("warp_active") and os.environ.get("WARP_PRIVATE_KEY"):
+    warp_addrs = [os.environ["WARP_ADDR_V4"] + "/32"]
+    if os.environ.get("WARP_ADDR_V6"):
+        warp_addrs.append(os.environ["WARP_ADDR_V6"] + "/128")
+    peer = {
+        "address": os.environ.get("WARP_ENDPOINT_HOST") or "engage.cloudflareclient.com",
+        "port": int(os.environ.get("WARP_ENDPOINT_PORT") or 2408),
+        "public_key": os.environ["WARP_PEER_PUB"],
+        "allowed_ips": ["0.0.0.0/0", "::/0"],
+        "persistent_keepalive_interval": 25,
+    }
+    reserved = [int(x) for x in os.environ.get("WARP_RESERVED", "").split(",") if x.strip().isdigit()]
+    if reserved:
+        peer["reserved"] = reserved
+    endpoints.append({
+        "type": "wireguard",
+        "tag": "warp-out",
+        "mtu": 1280,
+        "address": warp_addrs,
+        "private_key": os.environ["WARP_PRIVATE_KEY"],
+        "peers": [peer],
+    })
+    domains = [d.strip() for d in os.environ.get("warp_domains", "").split(",") if d.strip()]
+    if domains:
+        route_rules.append({
+            "domain_suffix": domains,
+            "outbound": "warp-out",
+        })
+
 cfg = {
     "log": {"level": "error", "timestamp": True},
     "dns": {
@@ -3039,6 +3225,10 @@ cfg = {
         "default_domain_resolver": "local"
     }
 }
+if endpoints:
+    cfg["endpoints"] = endpoints
+    cfg["route"]["rules"] = route_rules
+    cfg["route"]["final"] = "direct"
 
 with open(f"{work_dir}/singbox.json", "w", encoding="utf-8") as f:
     json.dump(cfg, f, indent=2, ensure_ascii=False)
@@ -3688,6 +3878,8 @@ PYEOF
     [ "${hy2_obfs_active:-0}" = "1" ] && obfs_desc="salamander 已开启 (旧客户端配置需重新导入)"
     local ech_desc="关闭 (默认稳态)"
     [ "${ENABLE_ECH:-0}" = "1" ] && ech_desc="已开启 (仅现代版 clash.yaml)"
+    local warp_desc="关闭"
+    [ "${warp_active:-0}" = "1" ] && warp_desc="已开启 (指定域名经 WARP 出站, 其余直连)"
     local sub_mode_desc="限时 15 分钟自动关闭 (建议导入后立刻执行 nyx sub-off)"
     [ "$SUB_TIMEOUT" -eq 0 ] && sub_mode_desc="长期常驻运行 (可用 nyx sub-off 随时关闭)"
 
@@ -3708,6 +3900,7 @@ ${clash_legacy_url}"
   - Argo模式 : ${argo_mode_desc}
   - Hy2 跳跃 : ${hop_desc}
   - Hy2 混淆 : ${obfs_desc}
+  - WARP解锁 : ${warp_desc}
   - 开机自启 : $(has_systemd && echo "已注册 Systemd 服务 (VPS重启自动恢复)" || echo "后台守护模式")
   - 订阅策略 : ${sub_mode_desc}
 
