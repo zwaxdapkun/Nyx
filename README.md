@@ -13,7 +13,7 @@
 
 **面向普通 Linux VPS 的零域名友好、纯单核极简、默认反指纹、主流客户端兼容的代理部署与运维套件**
 
-[![Version](https://img.shields.io/badge/Version-v1.0.7-7c3aed?style=flat-square)](https://github.com/zwaxdapkun/Nyx/releases)
+[![Version](https://img.shields.io/badge/Version-v1.0.8-7c3aed?style=flat-square)](https://github.com/zwaxdapkun/Nyx/releases)
 [![Core](https://img.shields.io/badge/Core-Sing--box%201.12%2B%20%7C%20Argo-0ea5e9?style=flat-square)](https://github.com/SagerNet/sing-box)
 [![Platform](https://img.shields.io/badge/OS-Debian%20%7C%20Ubuntu%20%7C%20CentOS%20%7C%20Alpine-10b981?style=flat-square)](#)
 [![Arch](https://img.shields.io/badge/Arch-amd64%20%7C%20arm64%20%7C%20armv7%20%7C%20386-f59e0b?style=flat-square)](#)
@@ -379,11 +379,14 @@ sysctl 参数按快照还原、Nyx 目录。保留并在报告明示：系统依
 
 ## 📋 版本迭代记录
 
+### `v1.0.8` (2026-12-25)
+* 🛠️ **自更新原子替换（严重问题修复）**：`nyx self-update` 成功提示后出现函数碎片报错，根因为原地覆盖正在运行的脚本自身。现改为同目录临时文件原子重命名替换，成功后立即退出并提示重新运行 `nyx`；`install_self_cli` 的复制与下载路径一并改为原子替换，并新增模拟自更新替换自身的回归测试。v1.0 冻结后仅修此严重问题，不加新功能。
+
 ### `v1.0.7` (2026-12-25)
 * 🌐 **WARP 分流可控**：`WARP_EXTRA_DOMAINS` 在内置清单基础上追加走 WARP 的域名，`WARP_DIRECT_DOMAINS` 设置直连例外且优先级最高；两者持久保存、重装沿用，`nyx status` / `nyx doctor` 只显示数量。未设置时路由与 v1.0.6 一致。
 * 🩺 **只读诊断补强**：`nyx doctor` 增加系统时间同步检查（未同步警告、不自动改时间）；新增 `nyx restore --check <备份文件>` 只读验包，校验完整性与路径安全性，不改现有配置、不显示备份主机名与凭证。
 * 🖥️ **状态可见**：入口面板增加 VPS 状态行（系统/内核/架构/虚拟化/BBR 实际算法、资源、地址族与遮蔽 IP、核心锁定版、服务与 WARP 分流数量），只读本机、不联网；安装结束汇总顶部增加 VPS 快照、核心版本与健康检查结果。
-* 🏁 v1.0 系列收官版；后续只修严重问题，新方向进入 v1.1 讨论。
+* 🏁 原定 v1.0 系列收官版；后因自更新严重问题发布 v1.0.8 修复。
 
 ### `v1.0.6` (2026-12-25)
 * 🩺 **`nyx doctor` 只读诊断**：一次检查配置、应运行服务、监听端口、Hy2 一致性、Argo/WARP/IP 证书状态、默认 DNS 体检、地址族、BBR 与资源；不改配置、不重启服务，输出遮蔽敏感信息。`nyx doctor --sni` 额外复检当前 Reality SNI 的外部 TLS 目标。
