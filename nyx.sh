@@ -25,7 +25,7 @@ export PATH=$PATH:/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin
 # ------------------------------------------------------------------------------
 # 版本与仓库元数据（每次迭代升级仅需递增 NYX_VERSION 与 NYX_BUILD_DATE）
 # ------------------------------------------------------------------------------
-NYX_VERSION="1.0.7"
+NYX_VERSION="1.0.8"
 NYX_BUILD_DATE="2026-12-25"
 NYX_CHANNEL="stable"
 REPO_RAW_URL="https://raw.githubusercontent.com/zwaxdapkun/Nyx/main/nyx.sh"
@@ -121,16 +121,37 @@ prompt_read() {
     printf -v "$var_name" '%s' "$input_val"
 }
 
+# 原子替换文件: 先复制到目标同目录临时文件, 再 rename 覆盖。
+# 禁止 cp 原地覆盖运行中的脚本自身: 同 inode 截断重写后, Bash 会按旧偏移
+# 继续读新文件并执行函数碎片 (v1.0.7 自更新事故)。rename 后运行中进程
+# 仍持有旧 inode, 不受影响。
+atomic_replace_file() {
+    local src="$1" dest="$2"
+    local tmp="${dest}.tmp.$$"
+    mkdir -p "$(dirname "$dest")" 2>/dev/null || return 1
+    rm -f "$tmp"
+    if cp -f "$src" "$tmp" && chmod +x "$tmp" && mv -f "$tmp" "$dest"; then
+        return 0
+    fi
+    rm -f "$tmp"
+    return 1
+}
+
 install_self_cli() {
     local src_path=""
     if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
         src_path=$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "")
     fi
     if [ -n "$src_path" ] && [ -f "$src_path" ] && [ "$src_path" != "$BIN_LINK" ] && [[ "$src_path" != /dev/fd/* ]]; then
-        cp -f "$src_path" "$BIN_LINK"
-        chmod +x "$BIN_LINK"
+        atomic_replace_file "$src_path" "$BIN_LINK" || true
     elif [ ! -x "$BIN_LINK" ] && [[ "$REPO_RAW_URL" != *"YOUR_GITHUB_USER"* ]]; then
-        curl -fsSL "$REPO_RAW_URL" -o "$BIN_LINK" 2>/dev/null && chmod +x "$BIN_LINK" || true
+        local tmp_dl="${BIN_LINK}.tmp.$$"
+        mkdir -p "$(dirname "$BIN_LINK")" 2>/dev/null || true
+        if curl -fsSL "$REPO_RAW_URL" -o "$tmp_dl" 2>/dev/null && chmod +x "$tmp_dl"; then
+            mv -f "$tmp_dl" "$BIN_LINK" 2>/dev/null || rm -f "$tmp_dl"
+        else
+            rm -f "$tmp_dl"
+        fi
     fi
 }
 
@@ -398,11 +419,16 @@ cmd_self_update() {
         return 1
     fi
     cp -f "$BIN_LINK" "${BIN_LINK}.bak" 2>/dev/null || true
-    cp -f "$tmp_script" "$BIN_LINK"
-    chmod +x "$BIN_LINK"
+    if ! atomic_replace_file "$tmp_script" "$BIN_LINK"; then
+        echo -e "${RED}新版脚本替换失败，本地命令未受影响。${NC}"
+        rm -f "$tmp_script"
+        return 1
+    fi
     rm -f "$tmp_script"
     echo -e "${GREEN}✔ Nyx 已安全更新至 v${remote_ver} (校验和已验证，旧版备份于 ${BIN_LINK}.bak)。${NC}"
-    echo -e "${CYAN}下次直接运行 nyx 即可使用新版本。${NC}"
+    echo -e "${CYAN}请重新运行 nyx 使用新版本。${NC}"
+    # 替换成功后立即退出: 当前进程运行的是旧版脚本, 不得再继续读取脚本文件
+    exit 0
 }
 
 get_server_ip() {
