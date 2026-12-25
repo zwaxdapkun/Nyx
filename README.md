@@ -13,7 +13,7 @@
 
 **面向普通 Linux VPS 的零域名友好、纯单核极简、默认反指纹、主流客户端兼容的代理部署与运维套件**
 
-[![Version](https://img.shields.io/badge/Version-v1.0.6-7c3aed?style=flat-square)](https://github.com/zwaxdapkun/Nyx/releases)
+[![Version](https://img.shields.io/badge/Version-v1.0.7-7c3aed?style=flat-square)](https://github.com/zwaxdapkun/Nyx/releases)
 [![Core](https://img.shields.io/badge/Core-Sing--box%201.12%2B%20%7C%20Argo-0ea5e9?style=flat-square)](https://github.com/SagerNet/sing-box)
 [![Platform](https://img.shields.io/badge/OS-Debian%20%7C%20Ubuntu%20%7C%20CentOS%20%7C%20Alpine-10b981?style=flat-square)](#)
 [![Arch](https://img.shields.io/badge/Arch-amd64%20%7C%20arm64%20%7C%20armv7%20%7C%20386-f59e0b?style=flat-square)](#)
@@ -138,7 +138,7 @@ Karing 使用 sing-box 相关核心，Nyx 服务端也使用 sing-box；这可�
 安装完成后，全局命令 `nyx` 自动注册至 `/usr/local/bin/nyx`。终端输入 `nyx` 即可呼出带顶部实时状态概览卡片的暗夜紫分组中文面板：
 
 ```text
-nyx                # 呼出分组式中文运维面板 (含顶部实时运行状态概览)
+nyx                # 呼出分组式中文运维面板 (顶部为 VPS 与运行状态, IP 已遮蔽)
 nyx qr             # 生成单节点终端二维码 (纯 Python 零依赖，免明文 HTTP 安全扫码)
 nyx info           # 查看所有单节点链接、现代版与老客户端兼容版订阅地址
 nyx status         # 查看 Systemd 服务状态、已放行端口与端口跳跃规则
@@ -155,6 +155,7 @@ nyx version        # 查看 Nyx 脚本版本、配置版本与核心组件版本
 nyx install        # 重新选择协议组合 (默认保留原端口与密钥)
 nyx backup [路径]  # 打包备份 /etc/nyx 配置与 info.txt (含凭证, 权限 600)
 nyx restore <文件> # 从备份包恢复配置 (校验完整性, 不自动重启)
+nyx restore --check <文件> # 只读验包: 完整性/路径/版本与时间, 不改配置
 nyx uninstall      # 卸载并按台账回滚规则, 输出三段式清理报告
 ```
 
@@ -180,7 +181,9 @@ nyx uninstall      # 卸载并按台账回滚规则, 输出三段式清理报告
 | `OUTBOUND_STRATEGY` | `prefer_ipv4` / `prefer_ipv6` / `ipv4_only` | `prefer_ipv4` | Sing-box 出站 IP 优先级 |
 | `SUB_TIMEOUT` | `900` / `0` | `900` | 订阅服务自动关闭秒数（`0` 为常驻） |
 | `WARP_UNLOCK` | `1` / `0` | `0` | WARP 路由解锁开关（指定域名走 WARP，其余直连；失败降级直连） |
-| `WARP_UNLOCK_DOMAINS` | `netflix.com,openai.com` | 内置清单 | 逗号分隔的域名后缀，覆盖内置解锁清单 |
+| `WARP_UNLOCK_DOMAINS` | `netflix.com,openai.com` | 内置清单 | 逗号分隔的域名后缀，整表覆盖基础清单 |
+| `WARP_EXTRA_DOMAINS` | `example.com,foo.bar` | 空（沿用已保存） | 在基础清单外追加走 WARP 的域名后缀；`none` 清空，持久保存 |
+| `WARP_DIRECT_DOMAINS` | `example.com` | 空（沿用已保存） | 直连例外域名后缀，优先级最高；`none` 清空，持久保存 |
 | `SUB_HTTPS` | `1` / `0` | `0` | IP 证书加密订阅开关（需 80 端口可达；失败降级 HTTP 并警告） |
 | `KEEP_CREDS` | `1` / `0` | `1` | 重跑部署时是否保留历史端口、密钥与随机填充方案 |
 
@@ -300,6 +303,22 @@ Nyx 锁定具体版本并内置 sha256 校验，优先保证可验证与兼容�
 可用 `WARP_UNLOCK_DOMAINS` 自定义）经 Cloudflare WARP 出站，
 其余流量仍从 VPS 直连。适合 VPS 出口 IP 被流媒体/AI 服务限制的场景；
 不需要就保持关闭。WARP 注册失败时自动降级全直连，节点照常可用。
+
+### 如何给 WARP 追加域名或设置直连例外？
+部署时设置环境变量即可，之后重装自动沿用：
+`WARP_EXTRA_DOMAINS="example.com,foo.bar"` 在基础清单外追加走 WARP
+的域名后缀；`WARP_DIRECT_DOMAINS="example.com"` 设置直连例外，
+优先级最高，高于基础与追加清单。用 `WARP_UNLOCK_DOMAINS` 整表覆盖
+基础清单时，追加与直连例外仍然叠加生效。清空已保存清单用
+`WARP_EXTRA_DOMAINS=none` 或 `WARP_DIRECT_DOMAINS=none` 后重跑部署。
+非法域名项会被提示并跳过；`nyx status` 与 `nyx doctor` 只显示
+基础/追加/例外数量，不打印完整自定义清单。
+
+### 节点异常时先查什么？
+先在 VPS 上运行 `nyx doctor`：只读检查配置、服务、监听、DNS、
+系统时间同步与资源，输出遮蔽敏感信息。doctor 有明确失败时按其
+下一步提示处理；没有明确失败时，再换推荐客户端复测，并查云安全组
+与端口放行。单次超时不能直接定性为某一方的问题。
 
 ### IP 证书加密订阅是什么？和域名证书有什么区别？
 无域名时也能给订阅链接启用 HTTPS：Nyx 用 Let's Encrypt 短效 IP 证书

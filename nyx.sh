@@ -25,7 +25,7 @@ export PATH=$PATH:/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin
 # ------------------------------------------------------------------------------
 # 版本与仓库元数据（每次迭代升级仅需递增 NYX_VERSION 与 NYX_BUILD_DATE）
 # ------------------------------------------------------------------------------
-NYX_VERSION="1.0.6"
+NYX_VERSION="1.0.7"
 NYX_BUILD_DATE="2026-12-25"
 NYX_CHANNEL="stable"
 REPO_RAW_URL="https://raw.githubusercontent.com/zwaxdapkun/Nyx/main/nyx.sh"
@@ -74,7 +74,9 @@ SUB_TIMEOUT="${SUB_TIMEOUT:-}"             # 900 | 0
 KEEP_CREDS="${KEEP_CREDS:-}"               # 1 | 0
 SUB_HTTPS="${SUB_HTTPS:-}"                 # 1 | 0 IP 证书加密订阅 (空=沿用现状态, 默认 0)
 WARP_UNLOCK="${WARP_UNLOCK:-}"             # 1 | 0 WARP 路由解锁 (空=沿用现状态, 默认 0)
-WARP_UNLOCK_DOMAINS="${WARP_UNLOCK_DOMAINS:-}" # 逗号分隔域名后缀, 空=内置解锁清单
+WARP_UNLOCK_DOMAINS="${WARP_UNLOCK_DOMAINS:-}" # 逗号分隔域名后缀, 空=内置解锁清单 (整表覆盖基础清单)
+WARP_EXTRA_DOMAINS="${WARP_EXTRA_DOMAINS:-}"   # 基础清单外追加走 WARP 的域名后缀 (空=沿用已保存, none=清空)
+WARP_DIRECT_DOMAINS="${WARP_DIRECT_DOMAINS:-}" # 直连例外域名后缀, 优先级最高 (空=沿用已保存, none=清空)
 NYX_SKIP_PREFLIGHT="${NYX_SKIP_PREFLIGHT:-0}" # 1=跳过部署前体检 (只读检测, 默认执行)
 
 # ------------------------------------------------------------------------------
@@ -1990,6 +1992,62 @@ resolve_warp_unlock() {
     echo "0"
 }
 
+# 规范化域名后缀清单: 分隔符 , ; 空格; 小写、去 *. 前缀与尾点、去重保序。
+# 非法项逐条提示到 stderr 并跳过; 输出逗号分隔清单。$1=原始清单 $2=清单名(提示用)
+normalize_domain_list() {
+    local raw="${1:-}" label="${2:-域名清单}" item out=""
+    raw=$(printf '%s' "$raw" | tr ';' ',' | tr '[:upper:]' '[:lower:]')
+    local old_ifs="$IFS"; IFS=', '
+    for item in $raw; do
+        item="${item#\*.}"; item="${item%.}"
+        [ -n "$item" ] || continue
+        if [[ "$item" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]] \
+           && [[ "$item" != *".."* ]] && [ "${#item}" -le 253 ]; then
+            case ",${out}," in *",${item},"*) ;; *) out="${out:+${out},}${item}" ;; esac
+        else
+            echo -e "  ${YELLOW}提示：${label} 中的「${item}」不是合法域名后缀, 已跳过。${NC}" >&2
+        fi
+    done
+    IFS="$old_ifs"
+    printf '%s' "$out"
+}
+
+domain_list_count() {
+    [ -n "${1:-}" ] || { echo 0; return 0; }
+    local n=0 item old_ifs="$IFS"; IFS=','
+    for item in $1; do [ -n "$item" ] && n=$((n + 1)); done
+    IFS="$old_ifs"; echo "$n"
+}
+
+domain_list_contains() {
+    case ",${1:-}," in *",${2},"*) return 0 ;; *) return 1 ;; esac
+}
+
+# 解析自定义分流清单: 显式 none=清空; 显式非空=规范化后采用; 空=沿用已保存设置
+# $1=环境变量值 $2=settings 键 $3=清单名
+resolve_warp_custom_list() {
+    if [ "${1:-}" = "none" ]; then printf ''; return 0; fi
+    if [ -n "${1:-}" ]; then normalize_domain_list "$1" "$3"; return 0; fi
+    normalize_domain_list "$(nyx_setting_get "$2")" "$3" 2>/dev/null
+}
+
+# WARP 分流计数 (基础/追加/直连例外), 供 status/doctor/面板只报数量不报清单。
+# 基础清单取部署时保存值 (含整表覆盖), 无保存值时按内置清单计。
+warp_domain_counts() {
+    local base extra direct item eff_extra=0 old_ifs="$IFS"
+    base=$(normalize_domain_list "$(nyx_setting_get WARP_BASE_DOMAINS)" "WARP 基础清单" 2>/dev/null)
+    [ -n "$base" ] || base="$WARP_DEFAULT_DOMAINS"
+    extra=$(normalize_domain_list "$(nyx_setting_get WARP_EXTRA_DOMAINS)" "WARP 追加清单" 2>/dev/null)
+    direct=$(normalize_domain_list "$(nyx_setting_get WARP_DIRECT_DOMAINS)" "WARP 直连例外" 2>/dev/null)
+    IFS=','
+    for item in $extra; do
+        [ -n "$item" ] || continue
+        domain_list_contains "$base" "$item" || eff_extra=$((eff_extra + 1))
+    done
+    IFS="$old_ifs"
+    echo "$(domain_list_count "$base") ${eff_extra} $(domain_list_count "$direct")"
+}
+
 # 解析 WARP 注册响应 JSON (stdin) 为 env 行; 字段不全返回 1
 warp_parse_reg() {
     local input
@@ -2554,7 +2612,11 @@ cmd_status() {
     saved_family=$(nyx_setting_get ADDR_FAMILY)
     [ -n "$saved_family" ] && echo -e "${DIM}│${NC}  ${CYAN}地址族:${NC} ${saved_family}"
     if [ "$(nyx_setting_get WARP_UNLOCK_ENABLED)" = "1" ]; then
-        echo -e "${DIM}│${NC}  ${CYAN}WARP 解锁:${NC} 已开启 (指定域名经 WARP 出站)"
+        local wc_base wc_extra wc_direct
+        read -r wc_base wc_extra wc_direct <<EOF
+$(warp_domain_counts)
+EOF
+        echo -e "${DIM}│${NC}  ${CYAN}WARP 解锁:${NC} 已开启 (基础 ${wc_base} / 追加 ${wc_extra} / 直连例外 ${wc_direct})"
     fi
     echo -e "${DIM}╰──────────────────────────────────────────────────────────────────────${NC}"
 }
@@ -2934,7 +2996,11 @@ EOF
     warp_setting=$(nyx_setting_get WARP_UNLOCK_ENABLED)
     if [ "$warp_setting" = "1" ]; then
         if [ -f "${CONF_DIR}/warp.env" ] && [ "$warp_endpoint" = "1" ]; then
-            doctor_report pass "WARP 解锁已开启且配置存在 (不保证任一外部服务解锁结果)"
+            local wc_base wc_extra wc_direct
+            read -r wc_base wc_extra wc_direct <<EOF
+$(warp_domain_counts)
+EOF
+            doctor_report pass "WARP 解锁已开启且配置存在 (基础 ${wc_base} / 追加 ${wc_extra} / 直连例外 ${wc_direct}; 不保证任一外部服务解锁结果)"
         else
             doctor_report warn "WARP 设置为开启但账户配置或出站端点缺失; 下一步: 重新部署或关闭 WARP"
         fi
@@ -3070,6 +3136,13 @@ EOF
         fi
     fi
 
+    # 系统时间同步: 只读; 未同步只警告 (TLS/Reality 对时间偏差敏感), 不自动改时间
+    case "$(time_sync_state)" in
+        synced)   doctor_report pass "系统时间已同步" ;;
+        unsynced) doctor_report warn "系统时间未同步; 时间偏差可能影响 TLS/Reality 握手, 下一步: 检查 systemd-timesyncd/chrony 状态" ;;
+        *)        doctor_report info "系统时间同步状态未知 (无可用本机来源, 不单独判故障)" ;;
+    esac
+
     # 网络与资源
     case "$family_label" in
         *纯\ IPv6*) doctor_report pass "地址族: ${family_label}" ;;
@@ -3181,10 +3254,45 @@ cmd_backup() {
 }
 
 # 从备份恢复配置: 先校验包完整性与条目安全性, 现有配置改名保留, 不自动重启
-cmd_restore() {
+# 只读验包: 校验完整性/路径/必要文件, 只显示版本与时间, 不落盘不改配置
+cmd_restore_check() {
     local src="${1:-}"
     if [ -z "$src" ] || [ ! -f "$src" ]; then
-        echo -e "${RED}用法: nyx restore <备份文件.tar.gz>${NC}"
+        echo -e "${RED}用法: nyx restore --check <备份文件.tar.gz>${NC}"
+        return 1
+    fi
+    local listing
+    if ! listing=$(tar -tzf "$src" 2>/dev/null); then
+        echo -e "${RED}备份包损坏或不是有效的 tar.gz。${NC}"
+        return 1
+    fi
+    if echo "$listing" | grep -qE '(^/|(^|/)\.\.(/|$))'; then
+        echo -e "${RED}备份包含不安全路径条目, 不可恢复。${NC}"
+        return 1
+    fi
+    if ! echo "$listing" | grep -q 'etc-nyx/creds.env' || ! echo "$listing" | grep -q 'backup-meta.env'; then
+        echo -e "${RED}备份包缺少 etc-nyx/creds.env 或 backup-meta.env, 不是 Nyx 配置备份。${NC}"
+        return 1
+    fi
+    local meta bver btime entries
+    meta=$(tar -xzOf "$src" ./backup-meta.env 2>/dev/null || tar -xzOf "$src" backup-meta.env 2>/dev/null || true)
+    bver=$(printf '%s\n' "$meta" | grep -m1 '^NYX_BACKUP_VERSION=' | cut -d= -f2- | tr -d '\r')
+    btime=$(printf '%s\n' "$meta" | grep -m1 '^NYX_BACKUP_TIME=' | cut -d= -f2- | tr -d '\r')
+    entries=$(printf '%s\n' "$listing" | grep -c .)
+    echo -e "${GREEN}✔ 备份包校验通过${NC}: Nyx v${bver:-未知} · 备份时间 ${btime:-未知} · 条目 ${entries} 个"
+    echo -e "${DIM}只读验包未修改任何配置; 恢复请运行 nyx restore ${src}${NC}"
+    return 0
+}
+
+cmd_restore() {
+    if [ "${1:-}" = "--check" ]; then
+        shift
+        cmd_restore_check "${1:-}"
+        return $?
+    fi
+    local src="${1:-}"
+    if [ -z "$src" ] || [ ! -f "$src" ]; then
+        echo -e "${RED}用法: nyx restore [--check] <备份文件.tar.gz>${NC}"
         return 1
     fi
     local listing
@@ -4079,7 +4187,22 @@ deploy_all() {
     else
         nyx_setting_set "WARP_UNLOCK_ENABLED" "0"
     fi
-    local warp_domains="${WARP_UNLOCK_DOMAINS:-$WARP_DEFAULT_DOMAINS}"
+    # WARP 分流清单: 基础 (内置或 WARP_UNLOCK_DOMAINS 整表覆盖) + 追加 - 直连例外(路由优先)
+    local warp_base_domains warp_extra_domains warp_direct_domains warp_domains item
+    warp_base_domains=$(normalize_domain_list "${WARP_UNLOCK_DOMAINS:-$WARP_DEFAULT_DOMAINS}" "WARP 基础清单")
+    [ -n "$warp_base_domains" ] || warp_base_domains="$WARP_DEFAULT_DOMAINS"
+    warp_extra_domains=$(resolve_warp_custom_list "$WARP_EXTRA_DOMAINS" "WARP_EXTRA_DOMAINS" "WARP 追加清单")
+    warp_direct_domains=$(resolve_warp_custom_list "$WARP_DIRECT_DOMAINS" "WARP_DIRECT_DOMAINS" "WARP 直连例外")
+    nyx_setting_set "WARP_BASE_DOMAINS" "$warp_base_domains"
+    nyx_setting_set "WARP_EXTRA_DOMAINS" "$warp_extra_domains"
+    nyx_setting_set "WARP_DIRECT_DOMAINS" "$warp_direct_domains"
+    warp_domains="$warp_base_domains"
+    local old_ifs_w="$IFS"; IFS=','
+    for item in $warp_extra_domains; do
+        [ -n "$item" ] || continue
+        domain_list_contains "$warp_domains" "$item" || warp_domains="${warp_domains},${item}"
+    done
+    IFS="$old_ifs_w"
 
     # 3. 安全生成并校验 Sing-box 1.12+ 配置
     if [ $need_singbox -eq 1 ]; then
@@ -4090,7 +4213,7 @@ deploy_all() {
         export urlpath_vl urlpath_vm urlpath_tr grpc_service REALITY_SNI TLS_SNI reality_priv reality_sid
         export pass_anytls pass_hy2 pass_tuic pass_ss ss_method anytls_padding_json WORK_DIR OUTBOUND_STRATEGY
         export hy2_obfs_active pass_hy2_obfs
-        export warp_active warp_domains WARP_PRIVATE_KEY WARP_PEER_PUB WARP_ENDPOINT_HOST
+        export warp_active warp_domains warp_direct_domains WARP_PRIVATE_KEY WARP_PEER_PUB WARP_ENDPOINT_HOST
         export WARP_ENDPOINT_PORT WARP_ADDR_V4 WARP_ADDR_V6 WARP_RESERVED
 
         python3 - <<'PYEOF'
@@ -4285,6 +4408,12 @@ if flag("warp_active") and os.environ.get("WARP_PRIVATE_KEY"):
         "private_key": os.environ["WARP_PRIVATE_KEY"],
         "peers": [peer],
     })
+    direct_domains = [d.strip() for d in os.environ.get("warp_direct_domains", "").split(",") if d.strip()]
+    if direct_domains:
+        route_rules.append({
+            "domain_suffix": direct_domains,
+            "outbound": "direct",
+        })
     domains = [d.strip() for d in os.environ.get("warp_domains", "").split(",") if d.strip()]
     if domains:
         route_rules.append({
@@ -5000,7 +5129,13 @@ PYEOF
     local ech_desc="关闭 (默认稳态)"
     [ "${ENABLE_ECH:-0}" = "1" ] && ech_desc="已开启 (仅现代版 clash.yaml)"
     local warp_desc="关闭"
-    [ "${warp_active:-0}" = "1" ] && warp_desc="已开启 (指定域名经 WARP 出站, 其余直连)"
+    if [ "${warp_active:-0}" = "1" ]; then
+        local wc_base wc_extra wc_direct
+        read -r wc_base wc_extra wc_direct <<EOF2
+$(warp_domain_counts)
+EOF2
+        warp_desc="已开启 (基础 ${wc_base} / 追加 ${wc_extra} / 直连例外 ${wc_direct}; 其余直连)"
+    fi
     local sub_mode_desc="限时 15 分钟自动关闭 (建议导入后立刻执行 nyx sub-off)"
     [ "$SUB_TIMEOUT" -eq 0 ] && sub_mode_desc="长期常驻运行 (可用 nyx sub-off 随时关闭)"
     if [ $sub_https_active -eq 1 ]; then
@@ -5017,10 +5152,39 @@ ${clash_legacy_url}"
         legacy_block="5. 老客户端兼容订阅: 当前仅选择了现代新协议，无传统兼容节点，已跳过生成 clash-legacy.yaml。"
     fi
 
+    # 部署结尾健康检查: 逐服务验活, 结果写入汇总顶部 (不再只追加末尾)
+    local health_ok=0 health_fail="" health_desc="未检测 (无 systemd)"
+    if has_systemd; then
+        sleep 2
+        local u
+        for u in $(expected_units); do
+            if systemctl is-active --quiet "${u}.service"; then
+                health_ok=$((health_ok + 1))
+            else
+                health_fail="${health_fail} ${u}"
+            fi
+        done
+        if [ -n "$health_fail" ]; then
+            health_desc="${health_ok} 个服务运行中, 异常:${health_fail} (排查: journalctl -u <服务名> -n 50 --no-pager, 或 nyx doctor)"
+        elif [ $health_ok -gt 0 ]; then
+            health_desc="${health_ok} 个服务全部运行中"
+        fi
+    fi
+    local snap_sb_ver snap_cf_ver
+    read -r snap_sb_ver snap_cf_ver <<EOF2
+$(installed_core_versions)
+EOF2
+
     cat > "${WORK_DIR}/info.txt" <<EOF
 ============================ Nyx v${NYX_VERSION} 部署汇总 ============================
+[VPS 快照]
+  - 系统     : $(vps_os_pretty) | 内核 $(uname -r 2>/dev/null || echo 未知) | $(uname -m 2>/dev/null || echo 未知) | $(vps_virt)
+  - 资源     : CPU $(preflight_cpu_cores)核 | 内存 $(vps_mem_used_mb)/$(preflight_mem_mb)MB | 磁盘可用 $(($(preflight_disk_mb) / 1024))GB | 运行 $(vps_uptime_label)
+  - 核心     : sing-box ${snap_sb_ver} (锁定 ${PIN_SINGBOX_VER}) | cloudflared ${snap_cf_ver} (锁定 ${PIN_CLOUDFLARED_VER})
+  - 健康检查 : ${health_desc}
+  - 时间同步 : $(time_sync_label)
 [系统与网络配置]
-  - 内核调优 : BBR + FQ + 自适应大缓冲 + MTU探测 | TFO=${ENABLE_TFO}
+  - 内核调优 : 拥塞控制 $(current_congestion_control || echo 未知) + FQ + 自适应大缓冲 + MTU探测 | TFO=${ENABLE_TFO}
   - 地址族   : $(addr_family_label "$server_ip" "$server_ipv6")${server_ip:+ | IPv4=${server_ip}}${server_ipv6:+ | IPv6=${server_ipv6}}
   - 出站策略 : ${OUTBOUND_STRATEGY} | ECH=${ech_desc}
   - 伪装域名 : Reality=${REALITY_SNI} | 证书=${cert_desc}
@@ -5054,37 +5218,117 @@ ${legacy_block}
 
 ============================ 快捷运维管理 ============================
   输入 nyx 打开中文运维面板 | 输入 nyx qr 生成节点终端二维码 | 输入 nyx sub-off 立即关停订阅
-  CLI: nyx {menu|qr|sni|info|status|sub-on|sub-off|restart|update|self-update|outbound|backup [路径]|restore <文件>|version|install|uninstall}
+  CLI: nyx {menu|qr|sni|info|status|sub-on|sub-off|restart|update|self-update|outbound|backup [路径]|restore [--check] <文件>|doctor [--sni]|version|install|uninstall}
 ========================================================================
 EOF
     chmod 600 "${WORK_DIR}/info.txt"
     rm -f "${WORK_DIR}/extra_lines.txt"
-
-    # 部署结尾健康检查: 逐服务验活, 部分失败如实汇总 (不再无条件报成功)
-    local health_ok=0 health_fail=""
-    if has_systemd; then
-        sleep 2
-        local u
-        for u in $(expected_units); do
-            if systemctl is-active --quiet "${u}.service"; then
-                health_ok=$((health_ok + 1))
-            else
-                health_fail="${health_fail} ${u}"
-            fi
-        done
-    fi
     if [ -n "$health_fail" ]; then
         echo -e "\n${YELLOW}⚠ 部署完成但以下服务未处于运行状态:${health_fail}${NC}"
-        echo -e "  排查: journalctl -u <服务名> -n 50 --no-pager ; 或运行 nyx status 查看状态。"
-        echo "健康检查: ${health_ok} 个服务运行中, 异常:${health_fail}" >> "${WORK_DIR}/info.txt"
-    elif [ $health_ok -gt 0 ]; then
-        echo "健康检查: ${health_ok} 个服务全部运行中。" >> "${WORK_DIR}/info.txt"
+        echo -e "  排查: journalctl -u <服务名> -n 50 --no-pager ; 或运行 nyx doctor 查看诊断。"
     fi
 
     show_progress 100 "全部所选协议部署完成！"
     sleep 0.5
     clear
     cat "${WORK_DIR}/info.txt"
+}
+
+# ------------------------------------------------------------------------------
+# VPS 本机信息与时间同步 (v1.0.7: 只读本机, 不联网; 失败降级未知, 不阻断面板)
+# ------------------------------------------------------------------------------
+time_sync_state() {
+    # 输出 synced|unsynced|unknown; NYX_TIME_SYNC_OVERRIDE 供 tests 注入
+    case "${NYX_TIME_SYNC_OVERRIDE:-}" in
+        synced|unsynced|unknown) echo "$NYX_TIME_SYNC_OVERRIDE"; return 0 ;;
+    esac
+    local v=""
+    if command -v timedatectl >/dev/null 2>&1; then
+        v=$(timedatectl show -p NTPSynchronized --value 2>/dev/null | tr -d ' \r\n')
+        [ "$v" = "yes" ] && { echo synced; return 0; }
+        [ "$v" = "no" ] && { echo unsynced; return 0; }
+        if timedatectl status 2>/dev/null | grep -qi 'system clock synchronized: yes'; then
+            echo synced; return 0
+        fi
+    fi
+    if command -v chronyc >/dev/null 2>&1; then
+        if chronyc tracking 2>/dev/null | grep -qi 'Leap status.*Normal'; then
+            echo synced; return 0
+        fi
+    fi
+    echo unknown
+}
+
+time_sync_label() {
+    case "$(time_sync_state)" in
+        synced) echo "已同步" ;; unsynced) echo "未同步" ;; *) echo "未知" ;;
+    esac
+}
+
+vps_os_pretty() {
+    local f="${NYX_OS_RELEASE_FILE:-/etc/os-release}" v=""
+    [ -f "$f" ] && v=$(grep -m1 '^PRETTY_NAME=' "$f" 2>/dev/null | cut -d= -f2- | tr -d '"\r')
+    echo "${v:-未知系统}"
+}
+
+vps_virt() {
+    local v=""
+    command -v systemd-detect-virt >/dev/null 2>&1 && v=$(systemd-detect-virt 2>/dev/null || true)
+    case "$v" in ""|none) echo "未知" ;; *) echo "$v" ;; esac
+}
+
+vps_mem_used_mb() {
+    awk '/^MemTotal:/ {t=$2} /^MemAvailable:/ {a=$2} END {if (t>0 && a>=0) print int((t-a)/1024); else print 0}' \
+        "${NYX_MEMINFO_FILE:-/proc/meminfo}" 2>/dev/null || echo 0
+}
+
+vps_uptime_label() {
+    local sec
+    sec=$(awk '{print int($1)}' "${NYX_UPTIME_FILE:-/proc/uptime}" 2>/dev/null || echo "")
+    case "$sec" in ''|*[!0-9]*) echo "未知"; return 0 ;; esac
+    if [ "$sec" -ge 86400 ]; then echo "$((sec / 86400))天"
+    elif [ "$sec" -ge 3600 ]; then echo "$((sec / 3600))小时"
+    else echo "$((sec / 60))分钟"; fi
+}
+
+# 本机地址 (只读网卡/路由, 不联网查询); NYX_LOCAL_IPV4/6 供 tests 注入
+local_ipv4() {
+    if [ -n "${NYX_LOCAL_IPV4:-}" ]; then echo "$NYX_LOCAL_IPV4"; return 0; fi
+    ip route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}'
+}
+
+local_ipv6() {
+    if [ -n "${NYX_LOCAL_IPV6:-}" ]; then echo "$NYX_LOCAL_IPV6"; return 0; fi
+    local cand
+    for cand in $(ip -6 addr show scope global 2>/dev/null | grep inet6 | awk '{print $2}' | cut -d/ -f1); do
+        if is_usable_ipv6 "$cand"; then echo "$cand"; return 0; fi
+    done
+    echo ""
+}
+
+mask_ipv4() {
+    case "${1:-}" in
+        *.*.*.*) echo "$(echo "$1" | cut -d. -f1-2).*.*" ;;
+        *) echo "无" ;;
+    esac
+}
+
+mask_ipv6() {
+    case "${1:-}" in
+        *:*)
+            local head
+            head=$(echo "$1" | cut -d: -f1-2)
+            echo "${head}:*:*:*:*:*:*" ;;
+        *) echo "无" ;;
+    esac
+}
+
+installed_core_versions() {
+    # 输出 "sing-box版本 cloudflared版本", 未安装为 -
+    local sb="-" cf="-"
+    [ -x "${WORK_DIR}/sing-box" ] && sb=$("${WORK_DIR}/sing-box" version 2>/dev/null | head -n 1 | awk '{print $3}')
+    [ -x "${WORK_DIR}/cloudflared" ] && cf=$("${WORK_DIR}/cloudflared" --version 2>/dev/null | awk '{print $3}')
+    echo "${sb:--} ${cf:--}"
 }
 
 # ------------------------------------------------------------------------------
@@ -5151,9 +5395,26 @@ PYEOF
         [ -z "$ports_brief" ] && ports_brief="仅隧道"
     fi
 
-    echo -e "${BRAND}╭─ 运行状态概览 ${DIM}────────────────────────────────────────────────────────${NC}"
-    echo -e "${DIM}│${NC}  核心: ${sb_st}    隧道: ${argo_st}    订阅: ${sub_st}"
-    echo -e "${DIM}│${NC}  SNI : ${CYAN}${cur_sni}${NC}    出站: ${cur_ob}    端口: ${DIM}${ports_brief}${NC}"
+    local cc_now mem_total mem_used disk_mb sb_ver cf_ver warp_line=""
+    cc_now=$(current_congestion_control)
+    mem_total=$(preflight_mem_mb); mem_used=$(vps_mem_used_mb); disk_mb=$(preflight_disk_mb)
+    read -r sb_ver cf_ver <<EOF
+$(installed_core_versions)
+EOF
+    if [ "$(nyx_setting_get WARP_UNLOCK_ENABLED)" = "1" ]; then
+        local wc_base wc_extra wc_direct
+        read -r wc_base wc_extra wc_direct <<EOF
+$(warp_domain_counts)
+EOF
+        warp_line="    WARP: 基础 ${wc_base} / 追加 ${wc_extra} / 直连例外 ${wc_direct}"
+    fi
+    echo -e "${BRAND}╭─ VPS 与运行状态 ${DIM}──────────────────────────────────────────────────────${NC}"
+    echo -e "${DIM}│${NC}  系统: $(vps_os_pretty) · 内核 $(uname -r 2>/dev/null || echo 未知) · $(uname -m 2>/dev/null || echo 未知) · $(vps_virt) · 拥塞控制: ${cc_now:-未知}"
+    echo -e "${DIM}│${NC}  资源: CPU $(preflight_cpu_cores)核 · 内存 ${mem_used}/${mem_total}MB · 磁盘可用 $((disk_mb / 1024))GB · 运行 $(vps_uptime_label)"
+    echo -e "${DIM}│${NC}  网络: IPv4 $(mask_ipv4 "$(local_ipv4)") · IPv6 $(mask_ipv6 "$(local_ipv6)") · 出站 ${cur_ob} · 时间$(time_sync_label)"
+    echo -e "${DIM}│${NC}  核心: sing-box ${sb_ver} (锁定 ${PIN_SINGBOX_VER}) · cloudflared ${cf_ver} (锁定 ${PIN_CLOUDFLARED_VER})"
+    echo -e "${DIM}│${NC}  服务: ${sb_st}    隧道: ${argo_st}    订阅: ${sub_st}${warp_line}"
+    echo -e "${DIM}│${NC}  SNI : ${CYAN}${cur_sni}${NC}    端口: ${DIM}${ports_brief}${NC}"
     echo -e "${DIM}╰────────────────────────────────────────────────────────────────────────${NC}"
 }
 
@@ -5270,11 +5531,11 @@ else
         self-update) cmd_self_update ;;
         outbound)    cmd_switch_outbound ;;
         backup)      cmd_backup "${2:-}" ;;
-        restore)     cmd_restore "${2:-}" ;;
+        restore)     shift; cmd_restore "$@" ;;
         uninstall)   cmd_uninstall ;;
         *)
             echo -e "Nyx v${NYX_VERSION} 用法:"
-            echo -e "  nyx {menu|install|qr|sni|info|status|doctor [--sni]|sub-on [分钟]|sub-off|restart|update|self-update|outbound|backup [路径]|restore <文件>|version|uninstall}"
+            echo -e "  nyx {menu|install|qr|sni|info|status|doctor [--sni]|sub-on [分钟]|sub-off|restart|update|self-update|outbound|backup [路径]|restore [--check] <文件>|version|uninstall}"
             exit 1
             ;;
     esac

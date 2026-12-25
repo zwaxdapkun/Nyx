@@ -19,7 +19,7 @@
 
 **A modular proxy deployment and operations suite for ordinary Linux VPS instances: no domain required, a single sing-box core, per-host randomized defaults, and subscriptions that keep older clients working.**
 
-[![Version](https://img.shields.io/badge/Version-v1.0.6-7c3aed?style=flat-square)](https://github.com/zwaxdapkun/Nyx/releases)
+[![Version](https://img.shields.io/badge/Version-v1.0.7-7c3aed?style=flat-square)](https://github.com/zwaxdapkun/Nyx/releases)
 [![Core](https://img.shields.io/badge/Core-Sing--box%201.12%2B%20%7C%20Argo-0ea5e9?style=flat-square)](https://github.com/SagerNet/sing-box)
 [![Platform](https://img.shields.io/badge/OS-Debian%20%7C%20Ubuntu%20%7C%20CentOS%20%7C%20Alpine-10b981?style=flat-square)](#requirements)
 [![Arch](https://img.shields.io/badge/Arch-amd64%20%7C%20arm64%20%7C%20armv7%20%7C%20386-f59e0b?style=flat-square)](#requirements)
@@ -208,6 +208,7 @@ nyx version        # Show Nyx script, config, and core component versions
 nyx install        # Re-run protocol selection (keeps existing ports and credentials by default)
 nyx backup [path]  # Archive /etc/nyx config and info.txt (contains credentials, mode 600)
 nyx restore <file> # Restore config from a backup archive (integrity checked, no auto-restart)
+nyx restore --check <file> # Read-only archive check: integrity, paths, version and time
 nyx uninstall      # Uninstall with ledger-based rollback and a three-part cleanup report
 ```
 
@@ -233,7 +234,9 @@ nyx uninstall      # Uninstall with ledger-based rollback and a three-part clean
 | `OUTBOUND_STRATEGY` | `prefer_ipv4` / `prefer_ipv6` / `ipv4_only` | `prefer_ipv4` | sing-box outbound IP preference |
 | `SUB_TIMEOUT` | `900` / `0` | `900` | Seconds before the subscription service auto-closes (`0` = always on) |
 | `WARP_UNLOCK` | `1` / `0` | `0` | WARP routing switch (listed domains via WARP, rest direct; falls back to direct on failure) |
-| `WARP_UNLOCK_DOMAINS` | `netflix.com,openai.com` | built-in list | Comma-separated domain suffixes replacing the built-in unlock list |
+| `WARP_UNLOCK_DOMAINS` | `netflix.com,openai.com` | built-in list | Comma-separated domain suffixes replacing the base unlock list |
+| `WARP_EXTRA_DOMAINS` | `example.com,foo.bar` | empty (keeps saved) | Extra domain suffixes routed via WARP on top of the base list; `none` clears; persisted |
+| `WARP_DIRECT_DOMAINS` | `example.com` | empty (keeps saved) | Direct-egress exceptions, highest priority; `none` clears; persisted |
 | `SUB_HTTPS` | `1` / `0` | `0` | IP-certificate HTTPS subscription (needs port 80 reachable; falls back to HTTP with a warning) |
 | `KEEP_CREDS` | `1` / `0` | `1` | Keep existing ports, credentials, and padding scheme when re-running deployment |
 
@@ -256,7 +259,7 @@ nyx uninstall      # Uninstall with ledger-based rollback and a three-part clean
 
 ### WARP routing unlock
 
-Off by default (`WARP_UNLOCK=1` to enable, or select it in the wizard). When on, domains on the unlock list — streaming and AI services such as Netflix, Disney+, and OpenAI by default — egress through Cloudflare WARP, while all other traffic leaves directly from the VPS. The list is replaceable via `WARP_UNLOCK_DOMAINS` (comma-separated domain suffixes).
+Off by default (`WARP_UNLOCK=1` to enable, or select it in the wizard). When on, domains on the unlock list — streaming and AI services such as Netflix, Disney+, and OpenAI by default — egress through Cloudflare WARP, while all other traffic leaves directly from the VPS. The list is replaceable via `WARP_UNLOCK_DOMAINS` (comma-separated domain suffixes). `WARP_EXTRA_DOMAINS` appends suffixes on top of the base list and `WARP_DIRECT_DOMAINS` sets direct-egress exceptions with the highest priority; both persist across redeploys, `none` clears them, and they still apply when the base list is replaced. Invalid entries are reported and skipped. `nyx status` and `nyx doctor` show base/extra/exception counts only. The entry panel shows local VPS status with masked IPs and reads no external service. Node trouble: run `nyx doctor` first (read-only; includes system time-sync), then retest with a suggested client.
 
 This is for hosts whose VPS egress IP is rejected by those services. If WARP registration fails, Nyx degrades to all-direct routing and the deployment continues; node availability does not depend on WARP. If you do not need it, leave it off.
 
