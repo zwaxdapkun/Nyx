@@ -90,7 +90,7 @@ echo "[static: restart / scan warning / cli]"
 [ "$(grep -c 'Restart=on-failure' nyx.sh)" -ge 3 ] && ok "Restart=on-failure in service/hop/mita drop-in" || bad "Restart coverage"
 grep -q '滥用投诉' nyx.sh && ok "/24 scan abuse warning" || bad "/24 warning"
 grep -q '请选择 SNI 获取方式 \[1-4\] (默认 1)' nyx.sh && ok "scan not default" || bad "scan default"
-grep -q 'backup)      cmd_backup' nyx.sh && grep -q 'restore)     cmd_restore' nyx.sh \
+grep -q 'backup)      cmd_backup' nyx.sh && grep -q 'restore)     shift; cmd_restore' nyx.sh \
     && ok "cli dispatch backup/restore" || bad "cli dispatch"
 grep -q 'MITA_INSTALLED_BY_NYX' nyx.sh && ok "mita install marker" || bad "mita marker"
 
