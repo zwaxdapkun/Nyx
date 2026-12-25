@@ -13,7 +13,7 @@
 
 **面向普通 Linux VPS 的零域名友好、纯单核极简、默认反指纹、主流客户端兼容的代理部署与运维套件**
 
-[![Version](https://img.shields.io/badge/Version-v1.0.5-7c3aed?style=flat-square)](https://github.com/zwaxdapkun/Nyx/releases)
+[![Version](https://img.shields.io/badge/Version-v1.0.6-7c3aed?style=flat-square)](https://github.com/zwaxdapkun/Nyx/releases)
 [![Core](https://img.shields.io/badge/Core-Sing--box%201.12%2B%20%7C%20Argo-0ea5e9?style=flat-square)](https://github.com/SagerNet/sing-box)
 [![Platform](https://img.shields.io/badge/OS-Debian%20%7C%20Ubuntu%20%7C%20CentOS%20%7C%20Alpine-10b981?style=flat-square)](#)
 [![Arch](https://img.shields.io/badge/Arch-amd64%20%7C%20arm64%20%7C%20armv7%20%7C%20386-f59e0b?style=flat-square)](#)
@@ -359,6 +359,12 @@ sysctl 参数按快照还原、Nyx 目录。保留并在报告明示：系统依
 ---
 
 ## 📋 版本迭代记录
+
+### `v1.0.6` (2026-12-25)
+* 🩺 **`nyx doctor` 只读诊断**：一次检查配置、应运行服务、监听端口、Hy2 一致性、Argo/WARP/IP 证书状态、默认 DNS 体检、地址族、BBR 与资源；不改配置、不重启服务，输出遮蔽敏感信息。`nyx doctor --sni` 额外复检当前 Reality SNI 的外部 TLS 目标。
+* 📱 **客户端选择提示**：README / README.en 基于有限实测给出 iOS、Android、PC 的优先尝试顺序与测试边界，补充安卓直连超时、TUIC 失败与 Hy2 不通的通用排查；是提示建议，不作全面兼容保证。
+* 📝 **措辞审计扩展**：文档边界与禁用表述断言扩充并接入 CI。
+* 🏁 v1.0 系列收官版；后续转入 v1.1 方向思考。
 
 ### `v1.0.5` (2026-12-24)
 * 🌍 **英文文档**：新增独立英文版 README.en.md（顶部语言切换），讲清核心特色与主要操作步骤；交互面板仍为中文界面，文档中已注明。
