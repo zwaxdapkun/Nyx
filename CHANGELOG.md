@@ -3,6 +3,16 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循语义化版本。
 
+## [Unreleased]
+
+### 新增
+- `nyx doctor` 只读诊断：检查配置、应运行服务、监听端口、Hy2 一致性、
+  Argo/WARP/IP 证书状态、默认 DNS 体检、地址族、BBR 与资源；输出遮蔽
+  敏感信息。`nyx doctor --sni` 额外复检当前 Reality SNI 的外部 TLS 目标。
+- README / README.en 客户端选择提示：基于有限实测给出 iOS、Android、PC
+  的优先尝试顺序与测试边界，并补充安卓直连超时、TUIC 失败与 Hy2
+  不通的通用排查；不作全面兼容保证。
+
 ## [1.0.5] - 2026-12-24
 
 主题：英文文档、部署体检与 BBR 检测、IPv6 完整性；轻负担，不加新协议。

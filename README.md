@@ -45,7 +45,7 @@
 
 ```mermaid
 flowchart LR
-    Client["全平台客户端<br/>(Clash Verge / CMFA / Shadowrocket / v2rayN)"]
+    Client["客户端<br/>(Clash Verge Rev / Karing / Shadowrocket / FlClash)"]
 
     subgraph Direct["直连 TCP 抗封锁通道"]
         RV["VLESS-Reality-Vision<br/>(优先 443 / 随机端口)"]
@@ -80,7 +80,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/zwaxdapkun/Nyx/main/nyx.sh)
 ```
 
 > [!TIP]
-> 常规 VPS 与一般跨境线路建议直接按回车选择默认的 **方案 A（VLESS-Reality-Vision + Argo 三路径：VMess / VLESS / Trojan）**，纯 TCP 高稳，兼容主流新老全平台客户端（旧版安卓 Clash Meta 请用 `clash-legacy.yaml`）。
+> 常规 VPS 与一般跨境线路建议直接按回车选择默认的 **方案 A（VLESS-Reality-Vision + Argo 三路径：VMess / VLESS / Trojan）**，纯 TCP 高稳，适合多数主流客户端（旧版安卓 Clash Meta 请用 `clash-legacy.yaml`）。
 
 ### 2. 无交互极客一行流（支持自动优选 SNI 与 优先 443）
 
@@ -99,21 +99,34 @@ AUTO_MODE=1 PROTOCOLS="A" SNI="auto" PREFER_443=1 bash <(curl -fsSL https://raw.
 
 | 方案 | 组合定位 | 包含协议 | 推荐人群与特点 |
 | :---: | :--- | :--- | :--- |
-| **A** *(默认)* | **全平台高稳纯 TCP** | `VLESS-Reality-Vision` + `Argo 三路径 (VMess/VLESS/Trojan)` | 零 UDP 波动风险，兼容主流新老客户端 |
+| **A** *(默认)* | **纯 TCP 高稳** | `VLESS-Reality-Vision` + `Argo 三路径 (VMess/VLESS/Trojan)` | 无 UDP 波动，适合多数主流客户端 |
 | **B** | **现代双 TCP 抗特征** | `VLESS-Reality-Vision` + `AnyTLS` + `Argo 三路径` | 增加第二条随机填充 TCP 备线，附带老版兼容订阅 |
 | **C** | **极简直连 + 可选加速** | `VLESS-Reality-Vision` + `AnyTLS` + `Hysteria2` | 适合对 UDP 较友好的线路，Hysteria2 作为可选加速 |
 | **D** | **自定义按需多选** | 10 种协议自由勾选 | 进阶按需组装，绝不安装未勾选组件 |
 
 ### 协议 × 客户端兼容矩阵
 
+下表表示协议与客户端的字段支持关系，不代表每个客户端版本、每种网络环境都已实测可用。实际连接还受客户端核心版本、DNS 策略、UDP 处理和线路路径影响。
+
 | 协议组合 | 传输层 | Clash Verge Rev / FlClash | 安卓 Clash Meta (CMFA) | Shadowrocket (iOS) | v2rayN / v2rayNG | 备注 |
 | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| **VLESS-Reality-Vision** | TCP | ✅ | ✅ | ✅ | ✅ | 日常主力直连，免证书高抗封锁 |
-| **Argo: VMess-WS** | TCP (CDN) | ✅ | ✅ | ✅ | ✅ | **全平台兜底路径**，AEAD (`alterId: 0`) |
+| **VLESS-Reality-Vision** | TCP | ✅ | ⚠️ 支持协议；有限测试曾出现直连超时 | ✅ | ✅ | 日常主力直连，免证书 |
+| **Argo: VMess-WS** | TCP (CDN) | ✅ | ✅ | ✅ | ✅ | 兜底路径，AEAD (`alterId: 0`) |
 | **Argo: VLESS-WS / Trojan-WS** | TCP (CDN) | ✅ | ✅ | ✅ | ✅ | 与 VMess 共用单隧道，零额外开销 |
-| **AnyTLS** | TCP | ✅ | ⚠️ 需 `v2.11+` | ⚠️ 需 `v2.2.80+` | ⚠️ 需 Sing-box 内核 | 单机动态随机 Padding；旧版 CMFA 请用兼容订阅 |
-| **Hysteria2 / TUIC v5** | QUIC/UDP | ✅ | ✅ | ✅ | ✅ | 可选 UDP 加速，受部分移动网络策略影响 |
+| **AnyTLS** | TCP | ✅ | ⚠️ 需 `v2.11+`；有限测试曾出现直连超时 | ⚠️ 需 `v2.2.80+` | ⚠️ 需 sing-box 内核 | 单机动态随机 Padding；旧版 CMFA 请用兼容订阅 |
+| **Hysteria2 / TUIC v5** | QUIC/UDP | ✅ | ⚠️ 支持协议；结果受版本与网络影响 | ✅ | ✅ | 可选 UDP 加速，受部分移动网络策略影响 |
 | **Snell v4 / Mieru / Sudoku** | TCP | ✅ (Mihomo) | ⚠️ 部分支持 | ⚠️ 仅 Snell | ❌ | 独立按需进程，面向进阶场景 |
+
+### 客户端选择提示（有限测试）
+
+以下是基于 2026-12-24 至 2026-12-25 有限实测的提示建议，不是兼容保证：
+
+- **iOS**：可优先尝试 Shadowrocket 或 Karing。
+- **Android**：可优先尝试 Karing；FlClash 可作备选。已有测试中，FlClash 的结果随 VPS 和节点类型不同而变化，遇到直连超时可换客户端复测。
+- **PC**：可优先尝试 Clash Verge Rev；Karing、FlClash 可作备选。
+- **CMFA**：在 2026-12-24 的有限测试中出现直连超时，因此暂不列为首选；这不代表所有版本和网络环境均不可用。旧版导入问题仍按下方 `clash-legacy.yaml` 说明处理。
+
+Karing 使用 sing-box 相关核心，Nyx 服务端也使用 sing-box；这可能减少跨实现差异，但只是机制解释，不能证明所有版本和网络都可用。获取 Karing 请只用官方渠道：[karing.app](https://karing.app)、[GitHub KaringX/karing](https://github.com/KaringX/karing)，或在 App Store 搜索 `karing vpn`；Android 请从官网或 GitHub 下载，避免仿冒来源。
 
 > [!IMPORTANT]
 > 选择 **方案 B** 或自定义勾选 `AnyTLS` / `Mieru` / `Sudoku` 时，Nyx 会并行输出 **`clash.yaml`**（现代全功能版）与 **`clash-legacy.yaml`**（自动过滤新协议与 ECH 字段）。使用旧版安卓 Clash Meta（`v2.8–v2.10`）请直接导入 `clash-legacy.yaml`，避免因不识别新字段导致整份订阅加载失败。
@@ -129,6 +142,8 @@ nyx                # 呼出分组式中文运维面板 (含顶部实时运行状
 nyx qr             # 生成单节点终端二维码 (纯 Python 零依赖，免明文 HTTP 安全扫码)
 nyx info           # 查看所有单节点链接、现代版与老客户端兼容版订阅地址
 nyx status         # 查看 Systemd 服务状态、已放行端口与端口跳跃规则
+nyx doctor         # 只读诊断配置、服务、监听、DNS 与资源（输出遮蔽敏感信息）
+nyx doctor --sni   # 同上，并复检当前 Reality SNI 的外部 TLS 目标
 nyx sni            # 启动 SNI 优选并热更换 Reality 伪装域名 (双 YAML 联动)
 nyx sub-on [分钟]  # 临时开启订阅服务 (默认 15 分钟后自动关闭)
 nyx sub-off        # 立即关闭订阅服务并撤回订阅端口防火墙规则
@@ -226,6 +241,12 @@ Debian / Ubuntu / CentOS / Alpine，amd64 / arm64 / armv7 / 386。
 <details>
 <summary><b>客户端与订阅</b></summary>
 
+### 安卓直连节点超时，Argo 节点却能连？
+先在 VPS 上运行 `nyx doctor`，确认服务端配置、服务、监听端口和 DNS 体检没有明确失败；再换推荐客户端复测，Android 可优先尝试 Karing，FlClash 可作备选。若换客户端后恢复，问题更可能在原客户端版本、核心或其 DNS/路由设置；若多个客户端都超时，再查云安全组、端口放行和线路路径。单次超时不能直接定性为某一方的问题。
+
+### TUIC 显示“失败”，和 Reality / AnyTLS 显示“超时”是一回事吗？
+不要混为一类。TUIC 走 QUIC/UDP，显示失败时先查 UDP 端口与云安全组、客户端 TUIC 支持和网络对 UDP 的处理；Reality / AnyTLS 是 TCP 直连，超时更常涉及 TCP 路径、客户端核心或 DNS/路由设置。先运行 `nyx doctor` 看服务端状态，再分别用推荐客户端复测。
+
 ### 旧版安卓 Clash Meta 导入报错？
 用 `clash-legacy.yaml` 订阅。Nyx 会同步输出现代版与老客户端兼容版，
 兼容版自动剔除 AnyTLS/Mieru/Sudoku/ECH 等旧内核不识别的字段，
@@ -260,9 +281,10 @@ v1.0.3 之后可直接 `nyx self-update`。
 Argo 临时隧道域名会变，需更新一次订阅。想轮换凭证时在向导选不保留。
 
 ### 服务显示 active 但代理连不上？
-先 `nyx status` 确认服务与端口，再按升级指南同方案重装刷新配置与
-隧道，多数可恢复。仍不通多为 IP/端口被封或云安全组未放行，
-查安全组与 `journalctl -u nyx-singbox -n 30 --no-pager`。
+先运行 `nyx doctor` 做只读诊断，再用 `nyx status` 确认服务与端口。
+若 doctor 没有明确失败，先换推荐客户端复测；仍不通再查云安全组、
+端口放行与 `journalctl -u nyx-singbox -n 30 --no-pager`，最后才考虑
+按升级指南同方案重装刷新配置与隧道。
 
 ### `nyx update` 和 `nyx self-update` 有什么区别？
 `update` 更新核心组件（sing-box/cloudflared）到 Nyx 锁定的已校验
@@ -299,6 +321,9 @@ SNI 优选中的 `/24` 同网段扫描会向邻居 IP 发起连接探测，
 
 <details>
 <summary><b>Hysteria2</b></summary>
+
+### Hysteria2 节点连不上，先查什么？
+先在 VPS 上运行 `nyx doctor`，看 Hy2 服务、UDP 监听、跳跃区间与混淆配置是否一致；再确认云安全组已放行 Hy2 端口（启用跳跃时还要放行整个区间），并确认客户端已重新导入开启混淆后的节点。doctor 只读检查，不会修改配置或重启服务。
 
 ### 混淆（salamander）开不开？
 全新安装默认开，抗特征更强；v1.0.2 及以前存量升级默认保持关，
