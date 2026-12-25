@@ -41,6 +41,9 @@ bash tests/test_ipv6.sh || fail=1
 echo "== doctor read-only diagnostics =="
 bash tests/test_doctor.sh || fail=1
 
+echo "== v1.0.7 warp domains/panel/restore-check =="
+bash tests/test_v107.sh || fail=1
+
 echo "== wording audit =="
 bash tests/test_wording.sh || fail=1
 
