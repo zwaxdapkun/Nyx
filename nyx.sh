@@ -25,8 +25,8 @@ export PATH=$PATH:/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin
 # ------------------------------------------------------------------------------
 # 版本与仓库元数据（每次迭代升级仅需递增 NYX_VERSION 与 NYX_BUILD_DATE）
 # ------------------------------------------------------------------------------
-NYX_VERSION="1.0.5"
-NYX_BUILD_DATE="2026-12-24"
+NYX_VERSION="1.0.6"
+NYX_BUILD_DATE="2026-12-25"
 NYX_CHANNEL="stable"
 REPO_RAW_URL="https://raw.githubusercontent.com/zwaxdapkun/Nyx/main/nyx.sh"
 
