@@ -2559,6 +2559,562 @@ cmd_status() {
     echo -e "${DIM}╰──────────────────────────────────────────────────────────────────────${NC}"
 }
 
+# ------------------------------------------------------------------------------
+# nyx doctor: 只读诊断 (不改配置/服务/防火墙, 不自动修复)
+# ------------------------------------------------------------------------------
+DOCTOR_PASS=0
+DOCTOR_WARN=0
+DOCTOR_FAIL=0
+DOCTOR_START=0
+
+doctor_report() {
+    # $1=pass|warn|fail|info $2=文本
+    case "$1" in
+        pass) DOCTOR_PASS=$((DOCTOR_PASS + 1)); echo -e "  ${GREEN}[通过]${NC} $2" ;;
+        warn) DOCTOR_WARN=$((DOCTOR_WARN + 1)); echo -e "  ${YELLOW}[警告]${NC} $2" ;;
+        fail) DOCTOR_FAIL=$((DOCTOR_FAIL + 1)); echo -e "  ${RED}[失败]${NC} $2" ;;
+        *) echo -e "  ${DIM}[信息]${NC} $2" ;;
+    esac
+}
+
+doctor_has_systemd() { has_systemd; }
+
+doctor_unit_state() {
+    # 输出 active|inactive|missing|unknown; 只读查询
+    local unit="$1"
+    doctor_has_systemd || { echo "unknown"; return 0; }
+    local state
+    state=$(timeout 2 systemctl is-active "${unit}.service" 2>/dev/null || true)
+    case "$state" in
+        active|inactive|failed|activating|deactivating) echo "$state" ;;
+        *)
+            if [ -f "${NYX_SYSTEMD_DIR:-/etc/systemd/system}/${unit}.service" ]; then
+                echo "inactive"
+            else
+                echo "missing"
+            fi
+            ;;
+    esac
+}
+
+doctor_listen_snapshot() {
+    # 输出 ss 监听快照; 无 ss 时输出空 (调用方降级为警告, 不误报失败)
+    command -v ss >/dev/null 2>&1 || return 0
+    timeout 2 ss -tuln 2>/dev/null || true
+}
+
+doctor_port_listening() {
+    # $1=snapshot $2=port $3=tcp|udp
+    printf '%s\n' "$1" | awk -v port=":$2" -v proto="$3" '
+        $1 == proto {
+            addr = $5
+            if (substr(addr, length(addr) - length(port) + 1) == port) found = 1
+        }
+        END { exit !found }'
+}
+
+doctor_dns_probe() {
+    # $1=domain $2=A|AAAA; 输出 "ok <数量> <毫秒>" 或 "fail 0 <毫秒>"; 只用系统解析器
+    python3 - "$1" "$2" <<'PYEOF' 2>/dev/null
+import signal, socket, sys, time
+domain, family_name = sys.argv[1], sys.argv[2]
+family = socket.AF_INET if family_name == "A" else socket.AF_INET6
+start = time.monotonic()
+def handler(signum, frame):
+    raise TimeoutError()
+try:
+    signal.signal(signal.SIGALRM, handler)
+    signal.setitimer(signal.ITIMER_REAL, 1.5)
+    infos = socket.getaddrinfo(domain, None, family, socket.SOCK_STREAM)
+    signal.setitimer(signal.ITIMER_REAL, 0)
+    addrs = {item[4][0] for item in infos}
+    elapsed = int((time.monotonic() - start) * 1000)
+    if addrs:
+        print(f"ok {len(addrs)} {elapsed}")
+    else:
+        print(f"fail 0 {elapsed}")
+except Exception:
+    elapsed = int((time.monotonic() - start) * 1000)
+    print(f"fail 0 {elapsed}")
+PYEOF
+}
+
+doctor_sni_probe() {
+    # $1=domain; 输出 "ok <详情>" 或 "warn <详情>"; 不输出解析到的 IP
+    python3 - "$1" <<'PYEOF' 2>/dev/null
+import socket, ssl, sys, time
+domain = sys.argv[1]
+start = time.monotonic()
+try:
+    infos = socket.getaddrinfo(domain, 443, socket.AF_UNSPEC, socket.SOCK_STREAM)
+    if not infos:
+        raise OSError("no address")
+    family, socktype, proto, _, sockaddr = infos[0]
+    raw = socket.socket(family, socktype, proto)
+    raw.settimeout(3)
+    raw.connect(sockaddr)
+    ctx = ssl.create_default_context()
+    ctx.set_alpn_protocols(["h2", "http/1.1"])
+    with ctx.wrap_socket(raw, server_hostname=domain) as tls:
+        version = tls.version() or "unknown"
+        alpn = tls.selected_alpn_protocol() or "none"
+    elapsed = int((time.monotonic() - start) * 1000)
+    detail = f"TLS={version} ALPN={alpn} 耗时={elapsed}ms"
+    if version == "TLSv1.3" and alpn == "h2":
+        print(f"ok {detail}")
+    else:
+        print(f"warn {detail} (Reality 伪装目标建议 TLS 1.3 + h2)")
+except Exception as exc:
+    print(f"warn 连接或证书校验未通过 ({type(exc).__name__})")
+PYEOF
+}
+
+doctor_config_summary() {
+    # 解析 singbox.json, 只输出协议/端口/DNS 等非敏感字段; 解析失败返回 1
+    [ -f "${WORK_DIR}/singbox.json" ] || return 1
+    python3 - "${WORK_DIR}/singbox.json" <<'PYEOF' 2>/dev/null
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    cfg = json.load(f)
+protocols = []
+listen = []
+sni = ""
+hy2_port = ""
+hy2_obfs = "0"
+argo = "0"
+tag_map = {
+    "vless-reality-in": "Reality-Vision",
+    "vless-reality-grpc-in": "Reality-gRPC",
+    "anytls-in": "AnyTLS",
+    "hy2-in": "Hysteria2",
+    "tuic-in": "TUIC",
+    "ss-in": "Shadowsocks",
+}
+for ib in cfg.get("inbounds", []):
+    tag = ib.get("tag", "")
+    if tag.startswith("argo-"):
+        argo = "1"
+        continue
+    name = tag_map.get(tag)
+    if name and name not in protocols:
+        protocols.append(name)
+    port = ib.get("listen_port")
+    listen_addr = str(ib.get("listen", ""))
+    if isinstance(port, int) and listen_addr not in ("127.0.0.1", "::1"):
+        proto = "udp" if ib.get("type") in ("hysteria2", "tuic") else "tcp"
+        listen.append(f"{port}/{proto}")
+        if ib.get("type") == "shadowsocks":
+            listen.append(f"{port}/udp")
+    if tag in ("vless-reality-in", "vless-reality-grpc-in"):
+        sni = ib.get("tls", {}).get("server_name", "") or sni
+    if tag == "hy2-in":
+        hy2_port = str(port or "")
+        hy2_obfs = "1" if ib.get("obfs", {}).get("type") == "salamander" else "0"
+if argo == "1":
+    protocols.append("Argo")
+dns_types = ",".join(sorted({str(s.get("type", "")) for s in cfg.get("dns", {}).get("servers", []) if s.get("type")}))
+direct_server = ""
+direct_strategy = ""
+for ob in cfg.get("outbounds", []):
+    if ob.get("tag") == "direct":
+        resolver = ob.get("domain_resolver", {})
+        if isinstance(resolver, dict):
+            direct_server = str(resolver.get("server", ""))
+            direct_strategy = str(resolver.get("strategy", ""))
+        break
+warp_endpoint = "1" if any(e.get("tag") == "warp-out" for e in cfg.get("endpoints", [])) else "0"
+fields = [
+    ",".join(protocols), sni, dns_types, direct_server, direct_strategy,
+    hy2_port, hy2_obfs, argo, warp_endpoint, ",".join(sorted(set(listen))),
+]
+print("|".join(fields))
+PYEOF
+}
+
+doctor_addr_family() {
+    # 优先用部署时保存的地址族; 无记录时只看本机 global 地址, 不外联探测
+    local saved
+    saved=$(nyx_setting_get ADDR_FAMILY)
+    if [ -n "$saved" ]; then
+        echo "$saved"
+        return 0
+    fi
+    local has4=0 has6=0 addr
+    if command -v ip >/dev/null 2>&1; then
+        while read -r addr; do
+            case "$addr" in
+                127.*|10.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*) ;;
+                *.*.*.*) has4=1 ;;
+            esac
+        done <<EOF
+$(ip -4 addr show scope global 2>/dev/null | awk '/inet / {print $2}' | cut -d/ -f1)
+EOF
+        while read -r addr; do
+            is_usable_ipv6 "$addr" && has6=1
+        done <<EOF
+$(ip -6 addr show scope global 2>/dev/null | awk '/inet6 / {print $2}' | cut -d/ -f1)
+EOF
+    fi
+    if [ $has4 -eq 1 ] && [ $has6 -eq 1 ]; then echo "双栈 (IPv4 + IPv6)"
+    elif [ $has6 -eq 1 ]; then echo "纯 IPv6 (无公网 IPv4)"
+    elif [ $has4 -eq 1 ]; then echo "仅 IPv4 (无公网 IPv6)"
+    else echo "未检测到公网地址"; fi
+}
+
+doctor_unit_memory_mb() {
+    # 输出服务内存 MB; 读不到输出空
+    doctor_has_systemd || return 0
+    local bytes
+    bytes=$(timeout 2 systemctl show "$1.service" -p MemoryCurrent --value 2>/dev/null || true)
+    case "$bytes" in
+        ''|*[!0-9]*) return 0 ;;
+        *) echo $((bytes / 1024 / 1024)) ;;
+    esac
+}
+
+doctor_elapsed() { echo $(( $(date +%s) - DOCTOR_START )); }
+
+cmd_doctor() {
+    local want_sni=0
+    if [ $# -eq 1 ] && [ "$1" = "--sni" ]; then
+        want_sni=1
+    elif [ $# -ne 0 ]; then
+        echo -e "${RED}参数无效: nyx doctor [--sni]${NC}" >&2
+        echo "用法: nyx doctor          只读诊断 (含默认 DNS 体检)" >&2
+        echo "      nyx doctor --sni    额外复检当前 Reality SNI 的 TLS 目标" >&2
+        return 2
+    fi
+
+    DOCTOR_PASS=0; DOCTOR_WARN=0; DOCTOR_FAIL=0
+    DOCTOR_START=$(date +%s)
+    echo -e "${BRAND}╭─ Nyx v${NYX_VERSION} 只读诊断 (doctor)${NC}"
+    echo -e "${DIM}│  只读检查: 不修改配置、服务与防火墙, 不自动修复。输出已遮蔽凭证与完整公网 IP。${NC}"
+
+    local summary="" protocols="" sni="" dns_types="" direct_server="" direct_strategy=""
+    local hy2_port="" hy2_obfs="0" argo_cfg="0" warp_endpoint="0" expected_listen=""
+    local deployed=0
+    [ -f "${CONF_DIR}/creds.env" ] && deployed=1
+    [ -f "${WORK_DIR}/info.txt" ] && deployed=1
+
+    if summary=$(doctor_config_summary); then
+        deployed=1
+        IFS='|' read -r protocols sni dns_types direct_server direct_strategy hy2_port hy2_obfs argo_cfg warp_endpoint expected_listen <<EOF
+$summary
+EOF
+        doctor_report pass "sing-box 配置可解析; 已部署协议: ${protocols:-无 sing-box 入站}"
+        if [ -x "${WORK_DIR}/sing-box" ]; then
+            if timeout 3 "${WORK_DIR}/sing-box" check -c "${WORK_DIR}/singbox.json" >/dev/null 2>&1; then
+                doctor_report pass "sing-box check 通过"
+            else
+                doctor_report fail "sing-box check 未通过; 下一步: 运行 ${WORK_DIR}/sing-box check -c ${WORK_DIR}/singbox.json 查看具体错误"
+            fi
+        else
+            doctor_report warn "未找到 sing-box 可执行文件, 跳过配置校验; 下一步: 确认 ${WORK_DIR}/sing-box 是否存在"
+        fi
+    elif [ -f "${WORK_DIR}/singbox.json" ]; then
+        doctor_report fail "sing-box 配置存在但无法解析; 下一步: 检查 JSON 语法, 或重新部署生成配置"
+    elif [ $deployed -eq 1 ]; then
+        doctor_report warn "未找到 sing-box 配置; 若只部署了独立协议可忽略, 否则下一步: 重新部署"
+    else
+        doctor_report fail "未检测到已部署配置; 下一步: 先运行 nyx install"
+    fi
+
+    # 由配置与 unit 文件推导应运行服务, 复用 expected_units 的判定
+    reset_protocol_flags
+    case ",${protocols}," in *",Reality-Vision,"*) P_REALITY_VISION=1 ;; esac
+    case ",${protocols}," in *",Reality-gRPC,"*) P_REALITY_GRPC=1 ;; esac
+    case ",${protocols}," in *",AnyTLS,"*) P_ANYTLS=1 ;; esac
+    case ",${protocols}," in *",Hysteria2,"*) P_HY2=1 ;; esac
+    case ",${protocols}," in *",TUIC,"*) P_TUIC=1 ;; esac
+    case ",${protocols}," in *",Shadowsocks,"*) P_SS=1 ;; esac
+    [ "$argo_cfg" = "1" ] && P_ARGO=1
+    local unit_dir="${NYX_SYSTEMD_DIR:-/etc/systemd/system}"
+    [ -f "${unit_dir}/nyx-snell.service" ] && P_SNELL=1
+    [ -f "${unit_dir}/nyx-sudoku.service" ] && P_SUDOKU=1
+    if [ -f "${unit_dir}/mita.service" ] || [ -f "${WORK_DIR}/mieru.json" ]; then P_MIERU=1; fi
+
+    local units unit state
+    units=$(expected_units)
+    if [ -z "$units" ]; then
+        [ $deployed -eq 1 ] && doctor_report warn "未推导出应运行服务; 下一步: 对照 nyx status 与部署方案"
+    elif ! doctor_has_systemd; then
+        doctor_report warn "当前环境无 systemd, 跳过服务状态检查; 应运行: ${units}"
+    else
+        for unit in $units; do
+            state=$(doctor_unit_state "$unit")
+            if [ "$state" = "active" ]; then
+                doctor_report pass "服务 ${unit} 运行中"
+            else
+                doctor_report fail "服务 ${unit} 状态为 ${state}; 下一步: systemctl status ${unit} 查看原因"
+            fi
+        done
+    fi
+
+    # 监听检查: 配置入站为失败级证据; 端口台账含订阅/ACME 临时端口, 只作警告
+    local snapshot="" entry port proto missing=""
+    snapshot=$(doctor_listen_snapshot)
+    if [ -z "$snapshot" ]; then
+        doctor_report warn "无法读取本机监听快照 (缺少 ss 或权限不足), 跳过端口监听检查"
+    else
+        local old_ifs="$IFS"; IFS=','
+        for entry in $expected_listen; do
+            [ -n "$entry" ] || continue
+            port="${entry%%/*}"; proto="${entry##*/}"
+            doctor_port_listening "$snapshot" "$port" "$proto" || missing="${missing} ${entry}"
+        done
+        IFS="$old_ifs"
+        # 独立协议端口来自 ports.env 台账
+        local key
+        for key in SNELL MIERU SUDOKU; do
+            local flag_var="P_${key}"
+            [ "${!flag_var:-0}" = "1" ] || continue
+            port=""
+            [ -f "${CONF_DIR}/ports.env" ] && port=$(grep "^${key}=" "${CONF_DIR}/ports.env" 2>/dev/null | tail -n 1 | cut -d= -f2)
+            [[ "$port" =~ ^[0-9]+$ ]] || continue
+            doctor_port_listening "$snapshot" "$port" tcp || missing="${missing} ${port}/tcp"
+            if [ "$key" = "SNELL" ]; then
+                doctor_port_listening "$snapshot" "$port" udp || missing="${missing} ${port}/udp"
+            fi
+        done
+        if [ -n "$missing" ]; then
+            doctor_report fail "以下已部署端口未监听:${missing}; 下一步: 先看对应服务状态与日志"
+        elif [ -n "$expected_listen" ] || [ -n "$units" ]; then
+            doctor_report pass "已部署协议端口均在本机监听"
+        fi
+        if [ -f "${CONF_DIR}/opened_ports.list" ]; then
+            local sub_port="" stale=""
+            [ -f "${CONF_DIR}/ports.env" ] && sub_port=$(grep "^SUB_PORT=" "${CONF_DIR}/ports.env" 2>/dev/null | tail -n 1 | cut -d= -f2)
+            while IFS='/' read -r port proto; do
+                [[ "$port" =~ ^[0-9]+$ ]] || continue
+                [ "$port" = "$sub_port" ] && continue
+                [ "$port" = "80" ] && continue
+                case " ${missing} " in *" ${port}/${proto} "*) continue ;; esac
+                doctor_port_listening "$snapshot" "$port" "$proto" || stale="${stale} ${port}/${proto}"
+            done < "${CONF_DIR}/opened_ports.list"
+            [ -n "$stale" ] && doctor_report warn "端口台账中有未监听记录:${stale}; 可能是订阅/证书临时端口或旧部署残留, 不单独判故障"
+        fi
+    fi
+
+    # Hy2 一致性
+    if [ "${P_HY2:-0}" = "1" ]; then
+        local obfs_setting
+        obfs_setting=$(nyx_setting_get HY2_OBFS_ENABLED)
+        if [ -n "$obfs_setting" ] && [ "$obfs_setting" != "$hy2_obfs" ]; then
+            doctor_report warn "Hy2 混淆设置与配置不一致 (设置=${obfs_setting}, 配置=${hy2_obfs}); 下一步: 重新部署同步, 客户端需重新导入"
+        else
+            doctor_report pass "Hy2 配置一致 (UDP ${hy2_port:-未知}, salamander 混淆=$([ "$hy2_obfs" = "1" ] && echo 开 || echo 关))"
+        fi
+        if [ -f "${CONF_DIR}/hy2_hop.conf" ]; then
+            local hop_start="" hop_end="" hop_target=""
+            IFS=':' read -r hop_start hop_end hop_target < "${CONF_DIR}/hy2_hop.conf"
+            if validate_hop_range "$hop_start" "$hop_end" && [ "$hop_target" = "$hy2_port" ]; then
+                doctor_report pass "Hy2 端口跳跃区间有效 (UDP ${hop_start}-${hop_end} -> ${hop_target})"
+                if doctor_has_systemd; then
+                    state=$(doctor_unit_state nyx-hy2-hop)
+                    [ "$state" = "active" ] || doctor_report warn "Hy2 跳跃规则服务状态为 ${state}; 重启后区间转发可能不恢复"
+                fi
+            else
+                doctor_report fail "Hy2 端口跳跃配置不一致 (区间 ${hop_start}-${hop_end} -> ${hop_target}, Hy2 端口 ${hy2_port:-未知}); 下一步: 重新部署 Hy2 跳跃"
+            fi
+        fi
+    fi
+
+    # Argo / WARP / IP 证书: 只报状态, 不显示域名与凭证
+    if [ "${P_ARGO:-0}" = "1" ]; then
+        if [ -f "${unit_dir}/nyx-cloudflared.service" ]; then
+            doctor_report pass "Argo 隧道已配置 (域名已遮蔽)"
+        else
+            doctor_report warn "配置含 Argo 入站但未找到 cloudflared 服务文件; 下一步: 对照 nyx status"
+        fi
+    else
+        doctor_report info "Argo 未启用"
+    fi
+
+    local warp_setting
+    warp_setting=$(nyx_setting_get WARP_UNLOCK_ENABLED)
+    if [ "$warp_setting" = "1" ]; then
+        if [ -f "${CONF_DIR}/warp.env" ] && [ "$warp_endpoint" = "1" ]; then
+            doctor_report pass "WARP 解锁已开启且配置存在 (不保证任一外部服务解锁结果)"
+        else
+            doctor_report warn "WARP 设置为开启但账户配置或出站端点缺失; 下一步: 重新部署或关闭 WARP"
+        fi
+    else
+        doctor_report info "WARP 解锁未启用"
+    fi
+
+    if [ "$(resolve_sub_https)" = "1" ]; then
+        local cert_file end_epoch now_epoch remain_days
+        cert_file=$(sub_ip_cert_file)
+        if [ -s "$cert_file" ] && command -v openssl >/dev/null 2>&1; then
+            end_epoch=$(python3 - "$cert_file" <<'PYEOF' 2>/dev/null
+import subprocess, sys
+from datetime import datetime, timezone
+out = subprocess.check_output(
+    ["openssl", "x509", "-in", sys.argv[1], "-noout", "-enddate"],
+    text=True, timeout=2)
+value = out.strip().split("=", 1)[1]
+dt = datetime.strptime(value, "%b %d %H:%M:%S %Y %Z").replace(tzinfo=timezone.utc)
+print(int(dt.timestamp()))
+PYEOF
+)
+            now_epoch=$(date +%s)
+            if [[ "$end_epoch" =~ ^[0-9]+$ ]]; then
+                remain_days=$(( (end_epoch - now_epoch) / 86400 ))
+                if [ "$end_epoch" -le "$now_epoch" ]; then
+                    doctor_report fail "IP 证书已过期; 下一步: 重新部署续期, 期间订阅降级明文 HTTP"
+                elif [ $remain_days -lt 1 ]; then
+                    doctor_report warn "IP 证书剩余不足 1 天; 下一步: 确认自动续期, 或重新部署"
+                else
+                    doctor_report pass "IP 证书有效, 剩余约 ${remain_days} 天"
+                fi
+            else
+                doctor_report warn "IP 证书存在但到期时间无法解析; 下一步: 检查证书文件"
+            fi
+        else
+            doctor_report fail "订阅 HTTPS 已开启但 IP 证书缺失; 下一步: 重新部署签发, 期间优先 nyx qr 扫码"
+        fi
+    else
+        doctor_report info "IP 证书加密订阅未启用"
+    fi
+
+    local family_label
+    family_label=$(doctor_addr_family)
+
+    # DNS 体检: 只用系统解析器, 不向外部 DoH 查询
+    echo -e "${DIM}│${NC}  ${CYAN}DNS 体检${NC} (系统解析器)"
+    if [ -n "$summary" ]; then
+        doctor_report info "sing-box DNS 类型: ${dns_types:-未知}; direct 解析器: ${direct_server:-未知}; strategy: ${direct_strategy:-未知}"
+    fi
+    local resolv_file="${NYX_RESOLV_CONF:-/etc/resolv.conf}"
+    local ns_count=0 ns_stub=0
+    if [ -f "$resolv_file" ]; then
+        ns_count=$(grep -cE '^[[:space:]]*nameserver[[:space:]]+' "$resolv_file" 2>/dev/null || true)
+        grep -qE '^[[:space:]]*nameserver[[:space:]]+127\.0\.0\.53([[:space:]]|$)' "$resolv_file" 2>/dev/null && ns_stub=1
+    fi
+    case "$ns_count" in ''|*[!0-9]*) ns_count=0 ;; esac
+    if [ "$ns_count" -eq 0 ]; then
+        doctor_report fail "系统解析器未配置 nameserver; 下一步: 检查 ${resolv_file} 与机房 DNS"
+    elif [ $ns_stub -eq 1 ]; then
+        doctor_report pass "系统解析器已配置 (${ns_count} 个 nameserver, 含 systemd-resolved stub; 地址已遮蔽)"
+    else
+        doctor_report pass "系统解析器已配置 (${ns_count} 个 nameserver; 地址已遮蔽)"
+    fi
+
+    local dns_a_ok=0 dns_aaaa_ok=0 dns_total=0 domain family probe p_status p_count p_ms
+    for domain in example.com www.microsoft.com; do
+        for family in A AAAA; do
+            if [ "$(doctor_elapsed)" -ge 10 ]; then
+                doctor_report warn "DNS 体检接近时限, 跳过剩余解析测试"
+                break 2
+            fi
+            probe=$(doctor_dns_probe "$domain" "$family")
+            read -r p_status p_count p_ms <<EOF
+$probe
+EOF
+            dns_total=$((dns_total + 1))
+            if [ "$p_status" = "ok" ]; then
+                [ "$family" = "A" ] && dns_a_ok=$((dns_a_ok + 1)) || dns_aaaa_ok=$((dns_aaaa_ok + 1))
+                doctor_report pass "DNS ${family} ${domain}: ${p_count} 个结果, ${p_ms}ms"
+            elif [ "$family" = "AAAA" ] && case "$family_label" in *仅\ IPv4*) true ;; *) false ;; esac; then
+                doctor_report info "DNS AAAA ${domain}: 无结果 (本机仅 IPv4, 属预期)"
+            elif [ "$family" = "A" ] && case "$family_label" in *纯\ IPv6*) true ;; *) false ;; esac; then
+                doctor_report info "DNS A ${domain}: 无结果 (本机纯 IPv6, 属预期)"
+            else
+                doctor_report warn "DNS ${family} ${domain}: 解析失败或超时 (${p_ms:-未知}ms)"
+            fi
+        done
+    done
+    if [ $dns_total -gt 0 ] && [ $dns_a_ok -eq 0 ] && [ $dns_aaaa_ok -eq 0 ]; then
+        doctor_report fail "系统 DNS 全部解析失败; 下一步: 检查 ${resolv_file}、systemd-resolved 与机房 DNS"
+    elif { [ $dns_a_ok -eq 0 ] && case "$family_label" in *纯\ IPv6*) false ;; *) true ;; esac; } \
+        || { [ $dns_aaaa_ok -eq 0 ] && case "$family_label" in *仅\ IPv4*) false ;; *) true ;; esac; }; then
+        doctor_report warn "DNS 某一地址族无成功结果; 可能是本机地址族限制, 结合下方地址族判断"
+    fi
+
+    if [ -n "$sni" ] && [ "$(doctor_elapsed)" -lt 11 ]; then
+        probe=$(doctor_dns_probe "$sni" A)
+        read -r p_status p_count p_ms <<EOF
+$probe
+EOF
+        if [ "$p_status" = "ok" ]; then
+            doctor_report pass "Reality SNI 域名 DNS A 解析正常 (${p_count} 个结果, ${p_ms}ms)"
+        else
+            doctor_report warn "Reality SNI 域名 DNS A 解析失败; 下一步: nyx doctor --sni 复检, 或更换 SNI"
+        fi
+    fi
+
+    if [ $dns_a_ok -gt 0 ] && [ "$(doctor_elapsed)" -lt 11 ]; then
+        local nx_domain="nyx-doctor-nonexistent-$$.example.com"
+        probe=$(doctor_dns_probe "$nx_domain" A)
+        read -r p_status p_count p_ms <<EOF
+$probe
+EOF
+        if [ "$p_status" = "ok" ]; then
+            doctor_report warn "不存在子域名也返回解析结果, 可能存在通配解析或 NXDOMAIN 改写; 仅作提示"
+        else
+            doctor_report pass "NXDOMAIN 行为未见异常"
+        fi
+    fi
+
+    if [ $want_sni -eq 1 ]; then
+        if [ -z "$sni" ]; then
+            doctor_report warn "未配置 Reality SNI, 跳过 TLS 复检"
+        else
+            probe=$(doctor_sni_probe "$sni")
+            p_status="${probe%% *}"
+            if [ "$p_status" = "ok" ]; then
+                doctor_report pass "Reality SNI TLS 复检通过 (${probe#ok })"
+            else
+                doctor_report warn "Reality SNI TLS 复检未完全通过 (${probe#warn }); 下一步: 换时段复测或更换 SNI"
+            fi
+        fi
+    fi
+
+    # 网络与资源
+    case "$family_label" in
+        *纯\ IPv6*) doctor_report pass "地址族: ${family_label}" ;;
+        *未检测到*) doctor_report warn "地址族: ${family_label}; 下一步: 检查网卡与云厂商网络配置" ;;
+        *) doctor_report pass "地址族: ${family_label}" ;;
+    esac
+    local cc
+    cc=$(current_congestion_control)
+    if bbr_supported; then
+        if [ "$cc" = "bbr" ]; then
+            doctor_report pass "BBR 已生效 (当前拥塞控制: bbr)"
+        else
+            doctor_report warn "内核支持 BBR 但当前拥塞控制为 ${cc:-未知}; 下一步: 重新部署应用网络调优"
+        fi
+    else
+        doctor_report info "内核不支持 BBR 或无法确认 (当前拥塞控制: ${cc:-未知})"
+    fi
+
+    local mem_avail_mb disk_mb load1 svc_mem_total=0 svc_mem_known=0 mem_mb
+    mem_avail_mb=$(awk '/^MemAvailable:/ {print int($2/1024); found=1; exit} END {if (!found) print 0}' \
+        "${NYX_MEMINFO_FILE:-/proc/meminfo}" 2>/dev/null || echo 0)
+    case "$mem_avail_mb" in ''|*[!0-9]*) mem_avail_mb=0 ;; esac
+    disk_mb=$(preflight_disk_mb)
+    load1=$(awk '{print $1}' "${NYX_LOADAVG_FILE:-/proc/loadavg}" 2>/dev/null || echo "未知")
+    for unit in $units; do
+        mem_mb=$(doctor_unit_memory_mb "$unit")
+        if [[ "$mem_mb" =~ ^[0-9]+$ ]]; then
+            svc_mem_total=$((svc_mem_total + mem_mb)); svc_mem_known=1
+        fi
+    done
+    if [ $mem_avail_mb -gt 0 ] && [ $mem_avail_mb -lt 64 ]; then
+        doctor_report warn "可用内存偏低: ${mem_avail_mb}MB; 磁盘可用 ${disk_mb}MB; 负载 ${load1}"
+    elif [ $disk_mb -gt 0 ] && [ $disk_mb -lt 500 ]; then
+        doctor_report warn "磁盘可用偏低: ${disk_mb}MB; 可用内存 ${mem_avail_mb}MB; 负载 ${load1}"
+    else
+        doctor_report pass "资源: 可用内存 ${mem_avail_mb}MB, 磁盘可用 ${disk_mb}MB, 负载 ${load1}"
+    fi
+    if [ $svc_mem_known -eq 1 ]; then
+        doctor_report info "Nyx 服务内存占用合计约 ${svc_mem_total}MB"
+    fi
+
+    echo -e "${DIM}╰─ 汇总: 通过 ${DOCTOR_PASS} · 警告 ${DOCTOR_WARN} · 失败 ${DOCTOR_FAIL} · 耗时 $(doctor_elapsed)s${NC}"
+    [ $DOCTOR_FAIL -eq 0 ]
+}
+
 cmd_sub_on() {
     local mins="${1:-15}"
     if ! [[ "$mins" =~ ^[0-9]+$ ]] || [ "$mins" -lt 1 ] || [ "$mins" -gt 1440 ]; then
@@ -4619,11 +5175,12 @@ show_management_menu() {
         echo -e "  ${BRAND}[ 系统维护 ]${NC}"
         echo -e "  ${YELLOW}10.${NC} 更新核心 (Sing-box / Argo)   ${YELLOW}11.${NC} 检查版本与在线自更新 Nyx"
         echo -e "  ${YELLOW}13.${NC} 备份配置 (nyx backup)        ${YELLOW}14.${NC} 从备份恢复配置 (nyx restore)"
+        echo -e "  ${YELLOW}15.${NC} 只读诊断 (nyx doctor)"
         echo -e "  ${RED}12.${NC} 彻底卸载并回滚规则（含清理报告）        ${DIM}0. 退出面板${NC}"
         print_divider
 
         local opt=""
-        prompt_read "  请选择操作 [0-14]: " opt
+        prompt_read "  请选择操作 [0-15]: " opt
         echo ""
         case "$opt" in
             1) [ -f "${WORK_DIR}/info.txt" ] && cat "${WORK_DIR}/info.txt" || echo -e "${RED}暂无部署信息${NC}" ;;
@@ -4649,6 +5206,7 @@ show_management_menu() {
                 prompt_read "请输入备份文件路径: " restore_path
                 [ -n "$restore_path" ] && cmd_restore "$restore_path"
                 ;;
+            15) cmd_doctor ;;
             12)
                 local confirm=""
                 prompt_read "确认彻底卸载并清理所有配置与防火墙规则? [y/N]: " confirm
@@ -4678,6 +5236,14 @@ case "${1:-}" in
 esac
 
 check_root
+
+# doctor 为只读命令: 在 install_self_cli 之前路由, 不复制/下载脚本
+if [ "${1:-}" = "doctor" ]; then
+    shift
+    cmd_doctor "$@"
+    exit $?
+fi
+
 install_self_cli
 
 if [ $# -eq 0 ]; then
@@ -4696,6 +5262,7 @@ else
         sni)         cmd_sni_tool ;;
         info)        [ -f "${WORK_DIR}/info.txt" ] && cat "${WORK_DIR}/info.txt" || echo -e "${RED}尚未部署，请先运行 nyx install${NC}" ;;
         status)      cmd_status ;;
+        doctor)      shift; cmd_doctor "$@" ;;
         sub-on)      cmd_sub_on "${2:-15}" ;;
         sub-off)     cmd_sub_off ;;
         restart)     cmd_restart ;;
@@ -4707,7 +5274,7 @@ else
         uninstall)   cmd_uninstall ;;
         *)
             echo -e "Nyx v${NYX_VERSION} 用法:"
-            echo -e "  nyx {menu|install|qr|sni|info|status|sub-on [分钟]|sub-off|restart|update|self-update|outbound|backup [路径]|restore <文件>|version|uninstall}"
+            echo -e "  nyx {menu|install|qr|sni|info|status|doctor [--sni]|sub-on [分钟]|sub-off|restart|update|self-update|outbound|backup [路径]|restore <文件>|version|uninstall}"
             exit 1
             ;;
     esac
