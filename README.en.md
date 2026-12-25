@@ -69,7 +69,7 @@ Optional extras, both off by default: [WARP routing](#warp-routing-unlock), [IP-
 
 ```mermaid
 flowchart LR
-    Client["Clients<br/>(Clash Verge / CMFA / Shadowrocket / v2rayN)"]
+    Client["Clients<br/>(Clash Verge Rev / Karing / Shadowrocket / FlClash)"]
 
     subgraph Direct["Direct TCP channels"]
         RV["VLESS-Reality-Vision<br/>(port 443 if free, else random)"]
@@ -120,7 +120,7 @@ Log in to the VPS as `root` and run:
 bash <(curl -fsSL https://raw.githubusercontent.com/zwaxdapkun/Nyx/main/nyx.sh)
 ```
 
-Press Enter to accept the default, **Plan A** (VLESS-Reality-Vision + Argo three-path: VMess / VLESS / Trojan). It is plain TCP, avoids UDP variability on high-latency links, and works with current and older mainstream clients. Older Android Clash Meta builds should import `clash-legacy.yaml`.
+Press Enter to accept the default, **Plan A** (VLESS-Reality-Vision + Argo three-path: VMess / VLESS / Trojan). It is plain TCP, avoids UDP variability on high-latency links, and suits most mainstream clients. Older Android Clash Meta builds should import `clash-legacy.yaml`.
 
 When the install finishes, import a node in one of two ways:
 
@@ -146,7 +146,7 @@ See [Environment variables](#environment-variables) for the full list.
 
 | Plan | Composition | Protocols included | When to pick it |
 | :---: | :--- | :--- | :--- |
-| **A** *(default)* | Direct TCP + Argo fallback | `VLESS-Reality-Vision` + Argo three-path (VMess/VLESS/Trojan) | Most hosts and links; no UDP involved; widest client support |
+| **A** *(default)* | Direct TCP + Argo fallback | `VLESS-Reality-Vision` + Argo three-path (VMess/VLESS/Trojan) | Most hosts and links; no UDP involved; broad client support |
 | **B** | Two direct TCP lines + Argo | `VLESS-Reality-Vision` + `AnyTLS` + Argo three-path | Adds a second direct line with randomized padding; legacy subscription included |
 | **C** | Direct only + optional UDP | `VLESS-Reality-Vision` + `AnyTLS` + `Hysteria2` | Links where UDP performs well and you do not want the Argo paths |
 | **D** | Custom selection | Any subset of the 10 supported protocols | You know exactly which protocols you want; nothing else is installed |
@@ -157,14 +157,27 @@ Re-running the installer (`nyx install`) lets you switch plans later. Ports and 
 
 ## Protocol and Client Compatibility
 
+The table below describes protocol and field support. It does not mean every client version has been tested on every network. Actual connections also depend on the client core version, DNS policy, UDP handling, and the network path.
+
 | Protocol | Transport | Clash Verge Rev / FlClash | Android Clash Meta (CMFA) | Shadowrocket (iOS) | v2rayN / v2rayNG | Notes |
 | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| **VLESS-Reality-Vision** | TCP | ✅ | ✅ | ✅ | ✅ | Main direct line; no certificate needed |
-| **Argo: VMess-WS** | TCP (CDN) | ✅ | ✅ | ✅ | ✅ | Fallback path for all platforms; AEAD (`alterId: 0`) |
+| **VLESS-Reality-Vision** | TCP | ✅ | ⚠️ supported; direct timeouts seen in limited testing | ✅ | ✅ | Main direct line; no certificate needed |
+| **Argo: VMess-WS** | TCP (CDN) | ✅ | ✅ | ✅ | ✅ | Fallback path; AEAD (`alterId: 0`) |
 | **Argo: VLESS-WS / Trojan-WS** | TCP (CDN) | ✅ | ✅ | ✅ | ✅ | Share the same tunnel as VMess; no extra process |
-| **AnyTLS** | TCP | ✅ | ⚠️ needs `v2.11+` | ⚠️ needs `v2.2.80+` | ⚠️ needs sing-box core | Per-host random padding; older CMFA: use the legacy subscription |
-| **Hysteria2 / TUIC v5** | QUIC/UDP | ✅ | ✅ | ✅ | ✅ | Optional UDP acceleration; some mobile networks throttle UDP |
+| **AnyTLS** | TCP | ✅ | ⚠️ needs `v2.11+`; direct timeouts seen in limited testing | ⚠️ needs `v2.2.80+` | ⚠️ needs sing-box core | Per-host random padding; older CMFA: use the legacy subscription |
+| **Hysteria2 / TUIC v5** | QUIC/UDP | ✅ | ⚠️ supported; results vary by version and network | ✅ | ✅ | Optional UDP acceleration; some mobile networks throttle UDP |
 | **Snell v4 / Mieru / Sudoku** | TCP | ✅ (Mihomo) | ⚠️ partial | ⚠️ Snell only | ❌ | Separate on-demand processes for specific needs |
+
+### Client suggestions from limited testing
+
+These are suggestions based on limited tests on 2026-12-24 and 2026-12-25, not a compatibility guarantee:
+
+- **iOS:** try Shadowrocket or Karing first.
+- **Android:** try Karing first; FlClash is an alternative. In the tests so far, FlClash results varied by VPS and node type, so retest with another client if direct nodes time out.
+- **PC:** try Clash Verge Rev first; Karing and FlClash are alternatives.
+- **CMFA:** direct-node timeouts appeared in the limited 2026-12-24 tests, so it is not listed first for now. That does not mean every version or network is affected. For older-build import problems, use `clash-legacy.yaml` as described below.
+
+Karing uses a sing-box-based core, and the Nyx server also uses sing-box. That may reduce cross-implementation differences, but it is only a possible explanation, not proof that every version and network will work. Get Karing only from official channels: [karing.app](https://karing.app), [GitHub KaringX/karing](https://github.com/KaringX/karing), or search the App Store for `karing vpn`. On Android, download from the official site or GitHub to avoid look-alike sources.
 
 > [!IMPORTANT]
 > With Plan B, or whenever AnyTLS / Mieru / Sudoku are selected, Nyx writes two subscriptions side by side: `clash.yaml` for modern clients and `clash-legacy.yaml` with newer protocols and ECH fields removed. Android Clash Meta `v2.8`–`v2.10` should import `clash-legacy.yaml`; the modern file would fail to load entirely on those versions.
@@ -182,6 +195,8 @@ nyx                # Open the interactive panel (with live status summary)
 nyx qr             # Show a per-node QR code in the terminal (pure Python, no HTTP exposure)
 nyx info           # Show all node links and both subscription URLs (modern + legacy)
 nyx status         # Show systemd service states, opened ports, and port-hopping rules
+nyx doctor         # Read-only checks for config, services, listeners, DNS, and resources (masked output)
+nyx doctor --sni   # Same, plus an external TLS recheck of the current Reality SNI target
 nyx sni            # Run SNI selection and hot-swap the Reality camouflage domain
 nyx sub-on [min]   # Temporarily enable the subscription service (auto-off after 15 min by default)
 nyx sub-off        # Disable the subscription service now and withdraw its firewall rule
@@ -323,7 +338,7 @@ No. Plan A (Reality + Argo three-path) works with no domain. Owning one lets you
 
 ### Which plan should I choose?
 
-- **A (default):** Reality + Argo three-path, plain TCP, widest client support. Start here.
+- **A (default):** Reality + Argo three-path, plain TCP, broad client support. Start here.
 - **B:** A plus AnyTLS, a second direct TCP line with randomized padding.
 - **C:** Reality + AnyTLS + Hysteria2, no Argo. For links where UDP works well.
 - **D:** Custom subset of the 10 protocols, for users who know what they want.
@@ -344,6 +359,14 @@ It probes neighboring IPs in the same `/24` block, which can trigger abuse compl
 
 <details>
 <summary><b>Clients and subscriptions</b></summary>
+
+### Android direct nodes time out, but Argo nodes connect. What should I check?
+
+Run `nyx doctor` on the VPS first to check the server config, services, listeners, and DNS. Then retest with a suggested client — Karing first on Android, with FlClash as an alternative. If another client works, the original client's version, core, or DNS/routing settings are the more likely place to look. If several clients time out, check the cloud security group, opened ports, and network path. One timeout alone does not identify the cause.
+
+### TUIC shows "failed" while Reality / AnyTLS show "timeout". Is that the same problem?
+
+Treat them separately. TUIC uses QUIC/UDP, so check the UDP port and security group, client TUIC support, and how the network handles UDP. Reality and AnyTLS are direct TCP; timeouts there more often involve the TCP path, client core, or DNS/routing settings. Run `nyx doctor` for the server side, then retest each protocol with a suggested client.
 
 ### Older Android Clash Meta rejects the subscription. Why?
 
@@ -366,6 +389,10 @@ Extra Cloudflare entry points for the same tunnel, there to survive DNS pollutio
 <details>
 <summary><b>Hysteria2</b></summary>
 
+### Hysteria2 does not connect. What should I check first?
+
+Run `nyx doctor` on the VPS and check the Hy2 service, UDP listener, hopping range, and obfuscation settings for consistency. Then confirm the cloud security group allows the Hy2 port — and the whole hopping range if hopping is enabled — and that the client re-imported the node after obfuscation was turned on. `nyx doctor` is read-only; it does not change config or restart services.
+
 ### Should salamander obfuscation be on?
 
 Fresh installs default to on; upgrades from v1.0.2 and earlier keep it off so existing clients keep working without re-import. Turning it on requires re-importing the Hysteria2 node, and very old clients may not support it — the wizard can switch it off.
@@ -381,7 +408,7 @@ Hopping rotates the client across a range of UDP ports, which helps against per-
 
 ### A service shows `active` but the proxy does not connect.
 
-Run `nyx status` to check services and ports first. Re-running `nyx install` with the same plan refreshes configs and the tunnel, which resolves most cases. If it still fails, the usual causes are a blocked IP/port or a cloud security group that was never opened; check the security group and `journalctl -u nyx-singbox -n 30 --no-pager`.
+Run `nyx doctor` for a read-only check, then `nyx status` for services and ports. If doctor reports no clear failure, retest with a suggested client. If it still fails, check the cloud security group, opened ports, and `journalctl -u nyx-singbox -n 30 --no-pager` before re-running `nyx install` with the same plan to refresh configs and the tunnel.
 
 ### Will reinstalling lose my ports and credentials?
 
