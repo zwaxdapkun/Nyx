@@ -51,6 +51,14 @@ DIM='\033[90m'
 BOLD='\033[1m'
 NC='\033[0m'
 
+# 面板边框 (纯展示; 标题与底边宽度由调用方决定, 输出与原内联写法一致)
+panel_top() { echo -e "${BRAND}╭─ $1${NC}"; }
+panel_bottom() {
+    local dashes=""
+    printf -v dashes '%*s' "${1:-70}" ''
+    echo -e "${DIM}╰${dashes// /─}${NC}"
+}
+
 # ------------------------------------------------------------------------------
 # 环境变量默认值（支持无交互一键部署）
 # 示例：AUTO_MODE=1 PROTOCOLS="A" SNI="auto" PREFER_443=1 bash nyx.sh
@@ -346,7 +354,7 @@ cmd_version() {
     local cf_ver="未安装"
     [ -x "${WORK_DIR}/cloudflared" ] && cf_ver=$("${WORK_DIR}/cloudflared" --version 2>/dev/null | awk '{print $3}')
 
-    echo -e "${BRAND}╭─ Nyx 版本与组件信息${NC}"
+    panel_top "Nyx 版本与组件信息"
     echo -e "${DIM}│${NC}  Nyx 脚本版本   : ${GREEN}v${NYX_VERSION}${NC} ${DIM}(${NYX_CHANNEL} | 构建日期: ${NYX_BUILD_DATE})${NC}"
     echo -e "${DIM}│${NC}  已部署配置版本 : ${YELLOW}${deployed_ver}${NC}"
     echo -e "${DIM}│${NC}  Sing-box 核心  : ${sb_ver:-未知}"
@@ -366,7 +374,7 @@ cmd_version() {
             fi
         fi
     fi
-    echo -e "${DIM}╰──────────────────────────────────────────────────────────────────────${NC}"
+    panel_bottom
 }
 
 cmd_self_update() {
@@ -870,7 +878,7 @@ cmd_qr() {
 
     local idx=0
     local lines=()
-    echo -e "${BRAND}╭─ 终端安全扫码导入 (无需开启公网 HTTP 订阅)${NC}"
+    panel_top "终端安全扫码导入 (无需开启公网 HTTP 订阅)"
     while IFS= read -r line; do
         [ -z "$line" ] && continue
         idx=$((idx + 1))
@@ -886,7 +894,7 @@ cmd_qr() {
         fi
         printf "${DIM}│${NC}  ${YELLOW}%2d.${NC} ${CYAN}%-10s${NC} %s\n" "$idx" "[$proto]" "$label"
     done < "${WORK_DIR}/nodes.txt"
-    echo -e "${DIM}╰──────────────────────────────────────────────────────────────────────${NC}"
+    panel_bottom
 
     [ $idx -eq 0 ] && return 1
     local pick=""
@@ -1677,6 +1685,47 @@ EOF
 # ------------------------------------------------------------------------------
 # 防火墙与 Hysteria2 端口跳跃管理（全部记录，卸载时按台账回滚并校验）
 # ------------------------------------------------------------------------------
+# 防火墙后端检测与规则增删 (ufw/firewalld/iptables/ip6tables 四处共用)
+fw_ufw_active() {
+    command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"
+}
+fw_firewalld_active() {
+    command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null
+}
+# $1=ufw 规格 $2=firewalld 规格 (两者区间写法不同)
+fw_allow_port() {
+    if fw_ufw_active; then ufw allow "$1" >/dev/null 2>&1 || true; fi
+    if fw_firewalld_active; then
+        firewall-cmd --zone=public --add-port="$2" >/dev/null 2>&1 || true
+        firewall-cmd --zone=public --permanent --add-port="$2" >/dev/null 2>&1 || true
+    fi
+}
+fw_remove_port() {
+    if fw_ufw_active; then ufw delete allow "$1" >/dev/null 2>&1 || true; fi
+    if fw_firewalld_active; then
+        firewall-cmd --zone=public --remove-port="$2" >/dev/null 2>&1 || true
+        firewall-cmd --zone=public --permanent --remove-port="$2" >/dev/null 2>&1 || true
+    fi
+}
+# $1=iptables/ip6tables $2=-I 或 -A, 其余为规则参数; 已存在则跳过
+fw_ensure_rule() {
+    local cmd="$1" mode="$2" pre=""; shift 2
+    if [ "${1:-}" = "-t" ]; then pre="-t $2"; shift 2; fi
+    command -v "$cmd" >/dev/null 2>&1 || return 0
+    # shellcheck disable=SC2086
+    "$cmd" $pre -C "$@" 2>/dev/null || "$cmd" $pre "$mode" "$@" >/dev/null 2>&1 || true
+}
+# $1=iptables/ip6tables, 其余为规则参数; 循环删除至不存在, 删除失败返回 1
+fw_delete_rule() {
+    local cmd="$1" pre=""; shift
+    if [ "${1:-}" = "-t" ]; then pre="-t $2"; shift 2; fi
+    command -v "$cmd" >/dev/null 2>&1 || return 0
+    # shellcheck disable=SC2086
+    while "$cmd" $pre -C "$@" 2>/dev/null; do
+        "$cmd" $pre -D "$@" >/dev/null 2>&1 || return 1
+    done
+}
+
 open_firewall_port() {
     local port="$1"
     local proto="${2:-both}"
@@ -1690,19 +1739,9 @@ open_firewall_port() {
         grep -qx "${port}/${p}" "${CONF_DIR}/opened_ports.list" || echo "${port}/${p}" >> "${CONF_DIR}/opened_ports.list"
         audit_log "fw-open ${port}/${p}"
 
-        if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
-            ufw allow "${port}/${p}" >/dev/null 2>&1 || true
-        fi
-        if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null; then
-            firewall-cmd --zone=public --add-port="${port}/${p}" >/dev/null 2>&1 || true
-            firewall-cmd --zone=public --permanent --add-port="${port}/${p}" >/dev/null 2>&1 || true
-        fi
-        if command -v iptables >/dev/null 2>&1; then
-            iptables -C INPUT -p "$p" --dport "$port" -j ACCEPT 2>/dev/null || iptables -I INPUT -p "$p" --dport "$port" -j ACCEPT >/dev/null 2>&1 || true
-        fi
-        if command -v ip6tables >/dev/null 2>&1; then
-            ip6tables -C INPUT -p "$p" --dport "$port" -j ACCEPT 2>/dev/null || ip6tables -I INPUT -p "$p" --dport "$port" -j ACCEPT >/dev/null 2>&1 || true
-        fi
+        fw_allow_port "${port}/${p}" "${port}/${p}"
+        fw_ensure_rule iptables -I INPUT -p "$p" --dport "$port" -j ACCEPT
+        fw_ensure_rule ip6tables -I INPUT -p "$p" --dport "$port" -j ACCEPT
     done
 }
 
@@ -1710,26 +1749,13 @@ close_firewall_port() {
     local port="$1"
     local p="$2"
     audit_log "fw-close ${port}/${p}"
-    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
-        ufw delete allow "${port}/${p}" >/dev/null 2>&1 || true
-    fi
-    if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null; then
-        firewall-cmd --zone=public --remove-port="${port}/${p}" >/dev/null 2>&1 || true
-        firewall-cmd --zone=public --permanent --remove-port="${port}/${p}" >/dev/null 2>&1 || true
-    fi
-    local rc=0
-    if command -v iptables >/dev/null 2>&1; then
-        while iptables -C INPUT -p "$p" --dport "$port" -j ACCEPT 2>/dev/null; do
-            iptables -D INPUT -p "$p" --dport "$port" -j ACCEPT >/dev/null 2>&1 || { rc=1; break; }
-        done
-        iptables -C INPUT -p "$p" --dport "$port" -j ACCEPT 2>/dev/null && rc=1
-    fi
-    if command -v ip6tables >/dev/null 2>&1; then
-        while ip6tables -C INPUT -p "$p" --dport "$port" -j ACCEPT 2>/dev/null; do
-            ip6tables -D INPUT -p "$p" --dport "$port" -j ACCEPT >/dev/null 2>&1 || { rc=1; break; }
-        done
-        ip6tables -C INPUT -p "$p" --dport "$port" -j ACCEPT 2>/dev/null && rc=1
-    fi
+    fw_remove_port "${port}/${p}" "${port}/${p}"
+    local rc=0 cmd
+    for cmd in iptables ip6tables; do
+        command -v "$cmd" >/dev/null 2>&1 || continue
+        fw_delete_rule "$cmd" INPUT -p "$p" --dport "$port" -j ACCEPT || rc=1
+        "$cmd" -C INPUT -p "$p" --dport "$port" -j ACCEPT 2>/dev/null && rc=1
+    done
     return $rc
 }
 
@@ -1741,23 +1767,12 @@ setup_hy2_port_hopping() {
     echo "${start_p}:${end_p}:${target_p}" > "${CONF_DIR}/hy2_hop.conf"
     audit_log "fw-hop-open ${start_p}:${end_p}/udp -> ${target_p}"
 
-    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
-        ufw allow "${start_p}:${end_p}/udp" >/dev/null 2>&1 || true
-    fi
-    if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null; then
-        firewall-cmd --zone=public --add-port="${start_p}-${end_p}/udp" >/dev/null 2>&1 || true
-        firewall-cmd --zone=public --permanent --add-port="${start_p}-${end_p}/udp" >/dev/null 2>&1 || true
-    fi
-    if command -v iptables >/dev/null 2>&1; then
-        iptables -C INPUT -p udp --dport "${start_p}:${end_p}" -j ACCEPT 2>/dev/null || iptables -I INPUT -p udp --dport "${start_p}:${end_p}" -j ACCEPT >/dev/null 2>&1 || true
-        iptables -t nat -C PREROUTING -p udp --dport "${start_p}:${end_p}" -j REDIRECT --to-ports "${target_p}" 2>/dev/null || \
-            iptables -t nat -A PREROUTING -p udp --dport "${start_p}:${end_p}" -j REDIRECT --to-ports "${target_p}" >/dev/null 2>&1 || true
-    fi
-    if command -v ip6tables >/dev/null 2>&1; then
-        ip6tables -C INPUT -p udp --dport "${start_p}:${end_p}" -j ACCEPT 2>/dev/null || ip6tables -I INPUT -p udp --dport "${start_p}:${end_p}" -j ACCEPT >/dev/null 2>&1 || true
-        ip6tables -t nat -C PREROUTING -p udp --dport "${start_p}:${end_p}" -j REDIRECT --to-ports "${target_p}" 2>/dev/null || \
-            ip6tables -t nat -A PREROUTING -p udp --dport "${start_p}:${end_p}" -j REDIRECT --to-ports "${target_p}" >/dev/null 2>&1 || true
-    fi
+    fw_allow_port "${start_p}:${end_p}/udp" "${start_p}-${end_p}/udp"
+    local cmd
+    for cmd in iptables ip6tables; do
+        fw_ensure_rule "$cmd" -I INPUT -p udp --dport "${start_p}:${end_p}" -j ACCEPT
+        fw_ensure_rule "$cmd" -A -t nat PREROUTING -p udp --dport "${start_p}:${end_p}" -j REDIRECT --to-ports "${target_p}"
+    done
 
     if has_systemd; then
         cat > "${WORK_DIR}/restore_hop.sh" <<EOF
@@ -1797,29 +1812,12 @@ rollback_hy2_port_hopping() {
     if [ -f "${CONF_DIR}/hy2_hop.conf" ]; then
         IFS=':' read -r start_p end_p target_p < "${CONF_DIR}/hy2_hop.conf"
         if [[ "$start_p" =~ ^[0-9]+$ && "$end_p" =~ ^[0-9]+$ && "$target_p" =~ ^[0-9]+$ ]]; then
-            if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
-                ufw delete allow "${start_p}:${end_p}/udp" >/dev/null 2>&1 || true
-            fi
-            if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null; then
-                firewall-cmd --zone=public --remove-port="${start_p}-${end_p}/udp" >/dev/null 2>&1 || true
-                firewall-cmd --zone=public --permanent --remove-port="${start_p}-${end_p}/udp" >/dev/null 2>&1 || true
-            fi
-            if command -v iptables >/dev/null 2>&1; then
-                while iptables -t nat -C PREROUTING -p udp --dport "${start_p}:${end_p}" -j REDIRECT --to-ports "${target_p}" 2>/dev/null; do
-                    iptables -t nat -D PREROUTING -p udp --dport "${start_p}:${end_p}" -j REDIRECT --to-ports "${target_p}" >/dev/null 2>&1 || break
-                done
-                while iptables -C INPUT -p udp --dport "${start_p}:${end_p}" -j ACCEPT 2>/dev/null; do
-                    iptables -D INPUT -p udp --dport "${start_p}:${end_p}" -j ACCEPT >/dev/null 2>&1 || break
-                done
-            fi
-            if command -v ip6tables >/dev/null 2>&1; then
-                while ip6tables -t nat -C PREROUTING -p udp --dport "${start_p}:${end_p}" -j REDIRECT --to-ports "${target_p}" 2>/dev/null; do
-                    ip6tables -t nat -D PREROUTING -p udp --dport "${start_p}:${end_p}" -j REDIRECT --to-ports "${target_p}" >/dev/null 2>&1 || break
-                done
-                while ip6tables -C INPUT -p udp --dport "${start_p}:${end_p}" -j ACCEPT 2>/dev/null; do
-                    ip6tables -D INPUT -p udp --dport "${start_p}:${end_p}" -j ACCEPT >/dev/null 2>&1 || break
-                done
-            fi
+            fw_remove_port "${start_p}:${end_p}/udp" "${start_p}-${end_p}/udp"
+            local cmd
+            for cmd in iptables ip6tables; do
+                fw_delete_rule "$cmd" -t nat PREROUTING -p udp --dport "${start_p}:${end_p}" -j REDIRECT --to-ports "${target_p}" || true
+                fw_delete_rule "$cmd" INPUT -p udp --dport "${start_p}:${end_p}" -j ACCEPT || true
+            done
         fi
         audit_log "fw-hop-close ${start_p}:${end_p}/udp -> ${target_p}"
         rm -f "${CONF_DIR}/hy2_hop.conf" "${WORK_DIR}/restore_hop.sh"
@@ -2072,6 +2070,15 @@ warp_domain_counts() {
     done
     IFS="$old_ifs"
     echo "$(domain_list_count "$base") ${eff_extra} $(domain_list_count "$direct")"
+}
+
+# WARP 分流计数描述 (基础/追加/直连例外), 供 status/doctor/面板/汇总共用
+warp_domain_desc() {
+    local wc_base wc_extra wc_direct
+    read -r wc_base wc_extra wc_direct <<EOF
+$(warp_domain_counts)
+EOF
+    echo "基础 ${wc_base} / 追加 ${wc_extra} / 直连例外 ${wc_direct}"
 }
 
 # 解析 WARP 注册响应 JSON (stdin) 为 env 行; 字段不全返回 1
@@ -2590,7 +2597,7 @@ count_established_for_ports() {
 }
 
 cmd_status() {
-    echo -e "${BRAND}╭─ Nyx v${NYX_VERSION} 运行状态${NC}"
+    panel_top "Nyx v${NYX_VERSION} 运行状态"
     if has_systemd; then
         for u in nyx-singbox nyx-argo-router nyx-cloudflared nyx-snell nyx-sudoku nyx-sub nyx-hy2-hop mita; do
             if systemctl list-unit-files 2>/dev/null | grep -q "^${u}\.service"; then
@@ -2638,13 +2645,9 @@ cmd_status() {
     saved_family=$(nyx_setting_get ADDR_FAMILY)
     [ -n "$saved_family" ] && echo -e "${DIM}│${NC}  ${CYAN}地址族:${NC} ${saved_family}"
     if [ "$(nyx_setting_get WARP_UNLOCK_ENABLED)" = "1" ]; then
-        local wc_base wc_extra wc_direct
-        read -r wc_base wc_extra wc_direct <<EOF
-$(warp_domain_counts)
-EOF
-        echo -e "${DIM}│${NC}  ${CYAN}WARP 解锁:${NC} 已开启 (基础 ${wc_base} / 追加 ${wc_extra} / 直连例外 ${wc_direct})"
+        echo -e "${DIM}│${NC}  ${CYAN}WARP 解锁:${NC} 已开启 ($(warp_domain_desc))"
     fi
-    echo -e "${DIM}╰──────────────────────────────────────────────────────────────────────${NC}"
+    panel_bottom
 }
 
 # ------------------------------------------------------------------------------
@@ -2875,7 +2878,7 @@ cmd_doctor() {
 
     DOCTOR_PASS=0; DOCTOR_WARN=0; DOCTOR_FAIL=0
     DOCTOR_START=$(date +%s)
-    echo -e "${BRAND}╭─ Nyx v${NYX_VERSION} 只读诊断 (doctor)${NC}"
+    panel_top "Nyx v${NYX_VERSION} 只读诊断 (doctor)"
     echo -e "${DIM}│  只读检查: 不修改配置、服务与防火墙, 不自动修复。输出已遮蔽凭证与完整公网 IP。${NC}"
 
     local summary="" protocols="" sni="" dns_types="" direct_server="" direct_strategy=""
@@ -3022,11 +3025,7 @@ EOF
     warp_setting=$(nyx_setting_get WARP_UNLOCK_ENABLED)
     if [ "$warp_setting" = "1" ]; then
         if [ -f "${CONF_DIR}/warp.env" ] && [ "$warp_endpoint" = "1" ]; then
-            local wc_base wc_extra wc_direct
-            read -r wc_base wc_extra wc_direct <<EOF
-$(warp_domain_counts)
-EOF
-            doctor_report pass "WARP 解锁已开启且配置存在 (基础 ${wc_base} / 追加 ${wc_extra} / 直连例外 ${wc_direct}; 不保证任一外部服务解锁结果)"
+            doctor_report pass "WARP 解锁已开启且配置存在 ($(warp_domain_desc); 不保证任一外部服务解锁结果)"
         else
             doctor_report warn "WARP 设置为开启但账户配置或出站端点缺失; 下一步: 重新部署或关闭 WARP"
         fi
@@ -3437,11 +3436,11 @@ cmd_switch_outbound() {
         echo -e "${RED}未检测到 Sing-box 配置文件。${NC}"
         return 1
     fi
-    echo -e "${BRAND}╭─ 切换 Sing-box 出站 IP 优先级${NC}"
+    panel_top "切换 Sing-box 出站 IP 优先级"
     echo -e "${DIM}│${NC}  ${YELLOW}1.${NC} prefer_ipv4 ${DIM}(IPv4 优先，常规推荐)${NC}"
     echo -e "${DIM}│${NC}  ${YELLOW}2.${NC} prefer_ipv6 ${DIM}(IPv6 优先，部分机器可改善流媒体风控)${NC}"
     echo -e "${DIM}│${NC}  ${YELLOW}3.${NC} ipv4_only   ${DIM}(强制仅走 IPv4 出站)${NC}"
-    echo -e "${DIM}╰──────────────────────────────────────────────────────────────────────${NC}"
+    panel_bottom
     local ch=""
     prompt_read "请选择 [1-3]: " ch
     local strat="prefer_ipv4"
@@ -4723,6 +4722,20 @@ def add_proxy(name, block_modern, is_legacy=True, block_legacy=None):
         legacy_names.append(name)
         legacy_blocks.append(block_legacy if block_legacy is not None else block_modern)
 
+# Clash 代理块构建: 现代版/legacy 共用, 字段差异由调用方以参数传入
+def proxy_block(name, typ, server, port, *fields, quote_server=True, pre_server=(), port_suffix=""):
+    srv = f'"{server}"' if quote_server else server
+    lines = [f'  - name: "{name}"', f"    type: {typ}"]
+    lines += [f"    {x}" for x in pre_server]
+    lines += [f"    server: {srv}", f"    port: {port}{port_suffix}"]
+    lines += [f"    {x}" for x in fields]
+    return "\n".join(lines)
+
+def ws_fields(path):
+    return ("network: ws", "ws-opts:", f"  path: /{path}", "  max-early-data: 2048",
+            "  early-data-header-name: Sec-WebSocket-Protocol", "  headers:",
+            f"    Host: {argo_domain}")
+
 if direct_host:
     if flag("P_REALITY_VISION"):
         pn = f"{node_tag}-Reality-Vision"
@@ -4731,21 +4744,11 @@ if direct_host:
             f"?encryption=none&flow=xtls-rprx-vision&security=reality&sni={reality_sni}"
             f"&fp=chrome&pbk={e['reality_pub']}&sid={e['reality_sid']}&type=tcp{tfo_q}#{pn}"
         )
-        blk = f"""  - name: "{pn}"
-    type: vless
-    server: "{direct_yaml_host}"
-    port: {e['p_rel_v']}
-    uuid: {e['uuid_rel_v']}
-    network: tcp
-    tls: true
-    udp: true
-    tfo: {tfo_bool}
-    flow: xtls-rprx-vision
-    servername: {reality_sni}
-    reality-opts:
-      public-key: {e['reality_pub']}
-      short-id: "{e['reality_sid']}"
-    client-fingerprint: chrome"""
+        blk = proxy_block(pn, "vless", direct_yaml_host, e['p_rel_v'],
+            f"uuid: {e['uuid_rel_v']}", "network: tcp", "tls: true", "udp: true", f"tfo: {tfo_bool}",
+            "flow: xtls-rprx-vision", f"servername: {reality_sni}", "reality-opts:",
+            f"  public-key: {e['reality_pub']}", f"  short-id: \"{e['reality_sid']}\"",
+            "client-fingerprint: chrome")
         add_proxy(pn, blk, is_legacy=True)
 
     if flag("P_ANYTLS"):
@@ -4755,16 +4758,9 @@ if direct_host:
             f"?sni={tls_sni}{tls_insec_q}{tfo_q}#{pn}"
         )
         # 严格保持最简稳态字段，不写入 min-idle-session，规避安卓端断流坑
-        blk = f"""  - name: "{pn}"
-    type: anytls
-    server: "{tls_connect_yaml}"
-    port: {e['p_anytls']}
-    password: "{e['pass_anytls']}"
-    client-fingerprint: chrome
-    udp: true
-    tfo: {tfo_bool}
-    sni: {tls_sni}
-    skip-cert-verify: {tls_skip_yaml}"""
+        blk = proxy_block(pn, "anytls", tls_connect_yaml, e['p_anytls'],
+            f"password: \"{e['pass_anytls']}\"", "client-fingerprint: chrome", "udp: true", f"tfo: {tfo_bool}",
+            f"sni: {tls_sni}", f"skip-cert-verify: {tls_skip_yaml}")
         add_proxy(pn, blk, is_legacy=False)
 
     if flag("P_HY2"):
@@ -4783,15 +4779,9 @@ if direct_host:
             f"hysteria2://{e['pass_hy2']}@{tls_connect_host}:{e['p_hy2']}"
             f"?sni={tls_sni}{tls_insec_q}{obfs_q}{mport_q}#{pn}"
         )
-        blk = f"""  - name: "{pn}"
-    type: hysteria2
-    server: "{tls_connect_yaml}"
-    port: {e['p_hy2']}{mport_line}
-    password: "{e['pass_hy2']}"{obfs_line}
-    sni: {tls_sni}
-    skip-cert-verify: {tls_skip_yaml}
-    alpn:
-      - h3"""
+        blk = proxy_block(pn, "hysteria2", tls_connect_yaml, e['p_hy2'],
+            f"password: \"{e['pass_hy2']}\"{obfs_line}", f"sni: {tls_sni}", f"skip-cert-verify: {tls_skip_yaml}",
+            "alpn:", "  - h3", port_suffix=mport_line)
         add_proxy(pn, blk, is_legacy=True)
 
     if flag("P_TUIC"):
@@ -4800,19 +4790,10 @@ if direct_host:
             f"tuic://{e['uuid_tuic']}:{e['pass_tuic']}@{tls_connect_host}:{e['p_tuic']}"
             f"?congestion_control=bbr&alpn=h3&sni={tls_sni}&udp_relay_mode=native&reduce_rtt=1{tls_allow_insec_q}#{pn}"
         )
-        blk = f"""  - name: "{pn}"
-    type: tuic
-    server: "{tls_connect_yaml}"
-    port: {e['p_tuic']}
-    uuid: {e['uuid_tuic']}
-    password: "{e['pass_tuic']}"
-    alpn:
-      - h3
-    reduce-rtt: true
-    udp-relay-mode: native
-    congestion-controller: bbr
-    sni: {tls_sni}
-    skip-cert-verify: {tls_skip_yaml}"""
+        blk = proxy_block(pn, "tuic", tls_connect_yaml, e['p_tuic'],
+            f"uuid: {e['uuid_tuic']}", f"password: \"{e['pass_tuic']}\"", "alpn:", "  - h3", "reduce-rtt: true",
+            "udp-relay-mode: native", "congestion-controller: bbr", f"sni: {tls_sni}",
+            f"skip-cert-verify: {tls_skip_yaml}")
         add_proxy(pn, blk, is_legacy=True)
 
     if flag("P_REALITY_GRPC"):
@@ -4823,48 +4804,25 @@ if direct_host:
             f"&pbk={e['reality_pub']}&sid={e['reality_sid']}&type=grpc"
             f"&serviceName={e['grpc_service']}&mode=gun{tfo_q}#{pn}"
         )
-        blk = f"""  - name: "{pn}"
-    type: vless
-    server: "{direct_yaml_host}"
-    port: {e['p_rel_g']}
-    uuid: {e['uuid_rel_g']}
-    network: grpc
-    tls: true
-    udp: true
-    tfo: {tfo_bool}
-    servername: {reality_sni}
-    grpc-opts:
-      grpc-service-name: {e['grpc_service']}
-    reality-opts:
-      public-key: {e['reality_pub']}
-      short-id: "{e['reality_sid']}"
-    client-fingerprint: chrome"""
+        blk = proxy_block(pn, "vless", direct_yaml_host, e['p_rel_g'],
+            f"uuid: {e['uuid_rel_g']}", "network: grpc", "tls: true", "udp: true", f"tfo: {tfo_bool}",
+            f"servername: {reality_sni}", "grpc-opts:", f"  grpc-service-name: {e['grpc_service']}",
+            "reality-opts:", f"  public-key: {e['reality_pub']}", f"  short-id: \"{e['reality_sid']}\"",
+            "client-fingerprint: chrome")
         add_proxy(pn, blk, is_legacy=True)
 
     if flag("P_MIERU") and flag("mieru_ok"):
         pn = f"{node_tag}-Mieru"
-        blk = f"""  - name: "{pn}"
-    type: mieru
-    server: "{direct_yaml_host}"
-    port: {e['p_mieru']}
-    transport: TCP
-    username: "{e['mieru_user']}"
-    password: "{e['pass_mieru']}"
-    multiplexing: MULTIPLEXING_LOW
-    handshake-mode: HANDSHAKE_STANDARD"""
+        blk = proxy_block(pn, "mieru", direct_yaml_host, e['p_mieru'],
+            "transport: TCP", f"username: \"{e['mieru_user']}\"", f"password: \"{e['pass_mieru']}\"",
+            "multiplexing: MULTIPLEXING_LOW", "handshake-mode: HANDSHAKE_STANDARD")
         add_proxy(pn, blk, is_legacy=False)
         extra_lines.append(f"[Mieru]  server={direct_yaml_host} | port={e['p_mieru']} | user={e['mieru_user']} | pass={e['pass_mieru']}")
 
     if flag("P_SUDOKU") and flag("sudoku_ok"):
         pn = f"{node_tag}-Sudoku"
-        blk = f"""  - name: "{pn}"
-    type: sudoku
-    server: "{direct_yaml_host}"
-    port: {e['p_sudoku']}
-    key: "{e['pass_sudoku']}"
-    aead-method: aes-128-gcm
-    padding-min: 10
-    padding-max: 30"""
+        blk = proxy_block(pn, "sudoku", direct_yaml_host, e['p_sudoku'],
+            f"key: \"{e['pass_sudoku']}\"", "aead-method: aes-128-gcm", "padding-min: 10", "padding-max: 30")
         add_proxy(pn, blk, is_legacy=False)
         extra_lines.append(f"[Sudoku] server={direct_yaml_host} | port={e['p_sudoku']} | key={e['pass_sudoku']} | aead=aes-128-gcm")
 
@@ -4873,42 +4831,23 @@ if direct_host:
         ss_b64 = base64.b64encode(f"{e['ss_method']}:{e['pass_ss']}".encode()).decode()
         ss_tfo = "?tfo=1" if flag("ENABLE_TFO") else ""
         nodes.append(f"ss://{ss_b64}@{direct_host}:{e['p_ss']}{ss_tfo}#{pn}")
-        blk = f"""  - name: "{pn}"
-    type: ss
-    server: "{direct_yaml_host}"
-    port: {e['p_ss']}
-    cipher: {e['ss_method']}
-    password: "{e['pass_ss']}"
-    udp: true
-    tfo: {tfo_bool}"""
+        blk = proxy_block(pn, "ss", direct_yaml_host, e['p_ss'],
+            f"cipher: {e['ss_method']}", f"password: \"{e['pass_ss']}\"", "udp: true", f"tfo: {tfo_bool}")
         add_proxy(pn, blk, is_legacy=True)
 
 if flag("P_SNELL") and flag("snell_ok"):
     if e.get("VPS_MODE") != "2" and server_ip:
         pn = f"{node_tag}-Snell-v4"
-        blk = f"""  - name: "{pn}"
-    type: snell
-    server: {server_ip}
-    port: {e['p_snell']}
-    psk: "{e['pass_snell']}"
-    version: 4
-    udp: true
-    tfo: {tfo_bool}"""
+        blk = proxy_block(pn, "snell", server_ip, e['p_snell'],
+            f"psk: \"{e['pass_snell']}\"", "version: 4", "udp: true", f"tfo: {tfo_bool}", quote_server=False)
         add_proxy(pn, blk, is_legacy=True)
         sline = f"{pn} = snell, {server_ip}, {e['p_snell']}, psk={e['pass_snell']}, version=4, reuse=true, tfo={tfo_bool}"
         surge_lines.append(sline)
         extra_lines.append(f"[Snell]  {sline}")
     if server_ipv6:
         pn = f"{node_tag}-Snell-v6"
-        blk = f"""  - name: "{pn}"
-    type: snell
-    ip-version: ipv6
-    server: "{server_ipv6}"
-    port: {e['p_snell']}
-    psk: "{e['pass_snell']}"
-    version: 4
-    udp: true
-    tfo: {tfo_bool}"""
+        blk = proxy_block(pn, "snell", server_ipv6, e['p_snell'],
+            f"psk: \"{e['pass_snell']}\"", "version: 4", "udp: true", f"tfo: {tfo_bool}", pre_server=("ip-version: ipv6",))
         add_proxy(pn, blk, is_legacy=True)
         sline6 = f"{pn} = snell, {server_ipv6}, {e['p_snell']}, psk={e['pass_snell']}, version=4, reuse=true, tfo={tfo_bool}"
         surge_lines.append(sline6)
@@ -4949,24 +4888,9 @@ if flag("P_ARGO") and argo_domain:
         vm_b64 = base64.b64encode(json.dumps(vm_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).decode("ascii")
         nodes.append(f"vmess://{vm_b64}")
 
-        blk_vm_base = f"""  - name: "{pnm}"
-    type: vmess
-    server: {d}
-    port: 443
-    uuid: {e['uuid_argo_vm']}
-    alterId: 0
-    cipher: auto
-    tls: true
-    udp: true
-    tfo: {tfo_bool}
-    servername: {argo_domain}{{ECH}}
-    network: ws
-    ws-opts:
-      path: /{e['urlpath_vm']}
-      max-early-data: 2048
-      early-data-header-name: Sec-WebSocket-Protocol
-      headers:
-        Host: {argo_domain}"""
+        blk_vm_base = proxy_block(pnm, "vmess", d, 443,
+            f"uuid: {e['uuid_argo_vm']}", "alterId: 0", "cipher: auto", "tls: true", "udp: true",
+            f"tfo: {tfo_bool}", f"servername: {argo_domain}{{ECH}}", *ws_fields(e['urlpath_vm']), quote_server=False)
         add_proxy(pnm, blk_vm_base.replace("{ECH}", ech_snip), is_legacy=True, block_legacy=blk_vm_base.replace("{ECH}", ""))
 
         # 2) VLESS-WS
@@ -4975,22 +4899,9 @@ if flag("P_ARGO") and argo_domain:
             f"vless://{e['uuid_argo_vl']}@{d}:443?encryption=none&security=tls"
             f"&sni={argo_domain}&type=ws&host={argo_domain}&path=%2F{e['urlpath_vl']}%3Fed%3D2048#{pnv}"
         )
-        blk_vl_base = f"""  - name: "{pnv}"
-    type: vless
-    server: {d}
-    port: 443
-    uuid: {e['uuid_argo_vl']}
-    tls: true
-    udp: true
-    tfo: {tfo_bool}
-    servername: {argo_domain}{{ECH}}
-    network: ws
-    ws-opts:
-      path: /{e['urlpath_vl']}
-      max-early-data: 2048
-      early-data-header-name: Sec-WebSocket-Protocol
-      headers:
-        Host: {argo_domain}"""
+        blk_vl_base = proxy_block(pnv, "vless", d, 443,
+            f"uuid: {e['uuid_argo_vl']}", "tls: true", "udp: true", f"tfo: {tfo_bool}",
+            f"servername: {argo_domain}{{ECH}}", *ws_fields(e['urlpath_vl']), quote_server=False)
         add_proxy(pnv, blk_vl_base.replace("{ECH}", ech_snip), is_legacy=True, block_legacy=blk_vl_base.replace("{ECH}", ""))
 
         # 3) Trojan-WS
@@ -4999,21 +4910,9 @@ if flag("P_ARGO") and argo_domain:
             f"trojan://{e['uuid_argo_tr']}@{d}:443?security=tls&sni={argo_domain}"
             f"&type=ws&host={argo_domain}&path=%2F{e['urlpath_tr']}%3Fed%3D2048#{pnt}"
         )
-        blk_tr_base = f"""  - name: "{pnt}"
-    type: trojan
-    server: {d}
-    port: 443
-    password: "{e['uuid_argo_tr']}"
-    udp: true
-    tfo: {tfo_bool}
-    sni: {argo_domain}{{ECH}}
-    network: ws
-    ws-opts:
-      path: /{e['urlpath_tr']}
-      max-early-data: 2048
-      early-data-header-name: Sec-WebSocket-Protocol
-      headers:
-        Host: {argo_domain}"""
+        blk_tr_base = proxy_block(pnt, "trojan", d, 443,
+            f"password: \"{e['uuid_argo_tr']}\"", "udp: true", f"tfo: {tfo_bool}", f"sni: {argo_domain}{{ECH}}",
+            *ws_fields(e['urlpath_tr']), quote_server=False)
         add_proxy(pnt, blk_tr_base.replace("{ECH}", ech_snip), is_legacy=True, block_legacy=blk_tr_base.replace("{ECH}", ""))
 
 def build_clash_yaml(blocks, names):
@@ -5156,11 +5055,7 @@ PYEOF
     [ "${ENABLE_ECH:-0}" = "1" ] && ech_desc="已开启 (仅现代版 clash.yaml)"
     local warp_desc="关闭"
     if [ "${warp_active:-0}" = "1" ]; then
-        local wc_base wc_extra wc_direct
-        read -r wc_base wc_extra wc_direct <<EOF2
-$(warp_domain_counts)
-EOF2
-        warp_desc="已开启 (基础 ${wc_base} / 追加 ${wc_extra} / 直连例外 ${wc_direct}; 其余直连)"
+        warp_desc="已开启 ($(warp_domain_desc); 其余直连)"
     fi
     local sub_mode_desc="限时 15 分钟自动关闭 (建议导入后立刻执行 nyx sub-off)"
     [ "$SUB_TIMEOUT" -eq 0 ] && sub_mode_desc="长期常驻运行 (可用 nyx sub-off 随时关闭)"
@@ -5428,20 +5323,16 @@ PYEOF
 $(installed_core_versions)
 EOF
     if [ "$(nyx_setting_get WARP_UNLOCK_ENABLED)" = "1" ]; then
-        local wc_base wc_extra wc_direct
-        read -r wc_base wc_extra wc_direct <<EOF
-$(warp_domain_counts)
-EOF
-        warp_line="    WARP: 基础 ${wc_base} / 追加 ${wc_extra} / 直连例外 ${wc_direct}"
+        warp_line="    WARP: $(warp_domain_desc)"
     fi
-    echo -e "${BRAND}╭─ VPS 与运行状态 ${DIM}──────────────────────────────────────────────────────${NC}"
+    panel_top "VPS 与运行状态 ${DIM}──────────────────────────────────────────────────────"
     echo -e "${DIM}│${NC}  系统: $(vps_os_pretty) · 内核 $(uname -r 2>/dev/null || echo 未知) · $(uname -m 2>/dev/null || echo 未知) · $(vps_virt) · 拥塞控制: ${cc_now:-未知}"
     echo -e "${DIM}│${NC}  资源: CPU $(preflight_cpu_cores)核 · 内存 ${mem_used}/${mem_total}MB · 磁盘可用 $((disk_mb / 1024))GB · 运行 $(vps_uptime_label)"
     echo -e "${DIM}│${NC}  网络: IPv4 $(mask_ipv4 "$(local_ipv4)") · IPv6 $(mask_ipv6 "$(local_ipv6)") · 出站 ${cur_ob} · 时间$(time_sync_label)"
     echo -e "${DIM}│${NC}  核心: sing-box ${sb_ver} (锁定 ${PIN_SINGBOX_VER}) · cloudflared ${cf_ver} (锁定 ${PIN_CLOUDFLARED_VER})"
     echo -e "${DIM}│${NC}  服务: ${sb_st}    隧道: ${argo_st}    订阅: ${sub_st}${warp_line}"
     echo -e "${DIM}│${NC}  SNI : ${CYAN}${cur_sni}${NC}    端口: ${DIM}${ports_brief}${NC}"
-    echo -e "${DIM}╰────────────────────────────────────────────────────────────────────────${NC}"
+    panel_bottom 72
 }
 
 show_management_menu() {
