@@ -59,8 +59,10 @@ cfg = json.load(open(sys.argv[1]))
 assert cfg["route"]["final"] == "warp-out"
 assert any(e["tag"] == "warp-out" for e in cfg["endpoints"])
 rules = cfg["route"]["rules"]
-assert rules[0]["outbound"] == "direct" and rules[0]["domain_suffix"] == ["direct.example.com"]
-assert rules[1]["outbound"] == "warp-out" and "example.org" in rules[1]["domain_suffix"]
+assert rules[0] == {"port": 53, "action": "hijack-dns"}, rules
+assert rules[1]["outbound"] == "direct" and rules[1]["domain_suffix"] == ["direct.example.com"]
+assert rules[2]["outbound"] == "warp-out" and "example.org" in rules[2]["domain_suffix"]
+assert cfg["route"]["default_domain_resolver"] == {"server": "local", "strategy": "prefer_ipv4"}
 PYEOF
 save_ip_apply_config off && ok "apply off restores" || bad "apply off restores"
 python3 - "$WORK_DIR/singbox.json" "$WORK_DIR/orig.json" <<'PYEOF' && ok "off: back to original form (no endpoints/rules/final)" || bad "off restore form"
@@ -174,3 +176,7 @@ echo "ui_saveip: PASS=$PASS FAIL=$FAIL"
 # 出口验证失败必须自动回滚, 不留未经验证的全局出站
 grep -q "WARP 出口验证失败" nyx.sh && ok "probe fail auto-rollback message" || bad "probe fail auto-rollback message"
 grep -q "验证失败即回滚" nyx.sh && ok "probe fail rollback logic" || bad "probe fail rollback logic"
+# 客户端等价验证: trace 之外还要验非 CF 域名/IP 目标/大响应/UDP DNS
+grep -q "客户端等价验证失败" nyx.sh && ok "client-equivalent probe checks" || bad "client-equivalent probe checks"
+grep -q "save_ip_probe_udp_dns" nyx.sh && ok "udp dns probe present" || bad "udp dns probe present"
+grep -q "hijack-dns" nyx.sh && ok "dns hijack rule present" || bad "dns hijack rule present"
