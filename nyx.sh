@@ -2156,74 +2156,79 @@ save_ip_probe_direct() {
     echo "$out"
 }
 
-# 经 WARP 验证新出口: 临时 sing-box socks 入站 + warp-out 全局出站查 trace。
-# 需已 ensure_warp_account 导出 WARP_*; 输出同上, 失败返回 1 (降级明示)。
+# 经 WARP 验证新出口: 用主 sing-box 实例的临时回环 socks 入站 (tag nyx-saveip-probe,
+# 由 save_ip_apply_config on <port> 注入, 验证后 save_ip_remove_probe 移除) 查 trace。
+# 不能另起临时 sing-box 实例: 与主服务同用一个 WARP 私钥时, WireGuard 同身份双客户端
+# 会互相抢占对端端点, 探针与主流量都可能断。输出 "loc warp ip", 失败原因记
+# SAVE_IP_PROBE_ERROR 并返回 1 (调用方降级明示, 不回滚已生效配置)。
 save_ip_probe_warp() {
-    [ -x "${WORK_DIR}/sing-box" ] && [ -n "${WARP_PRIVATE_KEY:-}" ] || return 1
-    local tmpdir port pid out tries=0
-    tmpdir=$(mktemp -d) || return 1
-    port=$(python3 -c "import random; print(random.randint(20000, 55000))" 2>/dev/null || echo 18080)
-    WARP_PROBE_PORT="$port" WARP_PRIVATE_KEY="${WARP_PRIVATE_KEY:-}" WARP_PEER_PUB="${WARP_PEER_PUB:-}" \
-    WARP_ENDPOINT_HOST="${WARP_ENDPOINT_HOST:-}" WARP_ENDPOINT_PORT="${WARP_ENDPOINT_PORT:-}" \
-    WARP_ADDR_V4="${WARP_ADDR_V4:-}" WARP_ADDR_V6="${WARP_ADDR_V6:-}" WARP_RESERVED="${WARP_RESERVED:-}" \
-    python3 - > "${tmpdir}/probe.json" <<'PYEOF' || { rm -rf "$tmpdir"; return 1; }
-import json, os
-addrs = [os.environ["WARP_ADDR_V4"] + "/32"]
-if os.environ.get("WARP_ADDR_V6"):
-    addrs.append(os.environ["WARP_ADDR_V6"] + "/128")
-peer = {
-    "address": os.environ.get("WARP_ENDPOINT_HOST") or "engage.cloudflareclient.com",
-    "port": int(os.environ.get("WARP_ENDPOINT_PORT") or 2408),
-    "public_key": os.environ["WARP_PEER_PUB"],
-    "allowed_ips": ["0.0.0.0/0", "::/0"],
-    "persistent_keepalive_interval": 25,
-}
-reserved = [int(x) for x in os.environ.get("WARP_RESERVED", "").split(",") if x.strip().isdigit()]
-if reserved:
-    peer["reserved"] = reserved
-cfg = {
-    "log": {"level": "error"},
-    "inbounds": [{"type": "socks", "tag": "probe-in",
-                  "listen": "127.0.0.1", "listen_port": int(os.environ["WARP_PROBE_PORT"])}],
-    "endpoints": [{"type": "wireguard", "tag": "warp-out", "mtu": 1280,
-                   "address": addrs, "private_key": os.environ["WARP_PRIVATE_KEY"],
-                   "peers": [peer]}],
-    "outbounds": [{"type": "direct", "tag": "direct"}],
-    "route": {"final": "warp-out"},
-}
-print(json.dumps(cfg))
-PYEOF
-    "${WORK_DIR}/sing-box" run -c "${tmpdir}/probe.json" >/dev/null 2>&1 &
-    pid=$!
+    local port="$1" out err_file tries=0
+    SAVE_IP_PROBE_ERROR=""
+    err_file=$(mktemp) || { SAVE_IP_PROBE_ERROR="无法创建临时文件"; return 1; }
     out=""
-    while [ $tries -lt 10 ]; do
-        sleep 1
-        out=$(curl -fsS --connect-timeout 3 --max-time 8 \
+    while [ $tries -lt 5 ]; do
+        if out=$(curl -fsS --connect-timeout 3 --max-time 8 \
             --socks5-hostname "127.0.0.1:${port}" \
-            "https://www.cloudflare.com/cdn-cgi/trace" 2>/dev/null) && break
-        out=""; tries=$((tries + 1))
+            "https://www.cloudflare.com/cdn-cgi/trace" 2>"$err_file"); then
+            break
+        fi
+        out=""; tries=$((tries + 1)); sleep 1
     done
-    kill "$pid" 2>/dev/null || true
-    wait "$pid" 2>/dev/null || true
-    rm -rf "$tmpdir"
-    [ -n "$out" ] || return 1
+    if [ -z "$out" ]; then
+        SAVE_IP_PROBE_ERROR="经临时 socks 入站查询 trace 失败: $(tail -n 1 "$err_file" 2>/dev/null)"
+        echo "$SAVE_IP_PROBE_ERROR" >&2
+        rm -f "$err_file"; return 1
+    fi
+    rm -f "$err_file"
     out=$(printf '%s' "$out" | save_ip_parse_trace)
-    [ -n "$out" ] || return 1
+    if [ -z "$out" ]; then
+        SAVE_IP_PROBE_ERROR="trace 响应缺少 loc 字段"
+        echo "$SAVE_IP_PROBE_ERROR" >&2
+        return 1
+    fi
     echo "$out"
 }
 
-# 把 save-ip 状态应用到 singbox.json: $1=on|off
+# 移除临时探针入站与探针路由规则 (验证后调用, 随后需重启 sing-box)
+save_ip_remove_probe() {
+    local cfg_file="${WORK_DIR}/singbox.json"
+    [ -f "$cfg_file" ] || return 1
+    python3 - "$cfg_file" <<'PYEOF'
+import json, os, sys
+path = sys.argv[1]
+cfg = json.load(open(path, encoding="utf-8"))
+cfg["inbounds"] = [i for i in cfg.get("inbounds", []) if i.get("tag") != "nyx-saveip-probe"]
+route = cfg.get("route", {})
+if "rules" in route:
+    route["rules"] = [r for r in route["rules"]
+                      if "nyx-saveip-probe" not in (r.get("inbound") or [])]
+    if not route["rules"]:
+        del route["rules"]
+tmp = path + ".tmp-saveip"
+with open(tmp, "w", encoding="utf-8") as f:
+    json.dump(cfg, f, indent=2, ensure_ascii=False)
+os.chmod(tmp, 0o600)
+os.replace(tmp, path)
+PYEOF
+}
+
+# 取一个空闲回环端口供临时探针入站使用
+save_ip_free_port() {
+    python3 -c "import socket; s=socket.socket(); s.bind(('127.0.0.1',0)); print(s.getsockname()[1]); s.close()" 2>/dev/null
+}
+
+# 把 save-ip 状态应用到 singbox.json: $1=on|off, $2=可选临时探针 socks 端口 (仅 on)
 # on: 确保 warp-out 端点与分流规则存在 (缺失则注入), route.final=warp-out
 # off: route.final=direct; 原状态无 WARP 分流时移除端点与规则, 恢复原配置形态
 # 依赖 WARP_* (on 且端点缺失时) 与保存清单; 失败返回 1 且不改原文件 (临时文件校验后替换)
 save_ip_apply_config() {
-    local mode="$1" cfg_file="${WORK_DIR}/singbox.json"
+    local mode="$1" probe_port="${2:-}" cfg_file="${WORK_DIR}/singbox.json"
     [ -f "$cfg_file" ] || return 1
     local prev_warp
     prev_warp=$(nyx_setting_get "SAVE_IP_PREV_WARP")
     local err_file rc=0
     err_file=$(mktemp) || return 1
-    SAVE_IP_MODE="$mode" SAVE_IP_PREV_WARP_VAL="${prev_warp:-0}" \
+    SAVE_IP_MODE="$mode" SAVE_IP_PREV_WARP_VAL="${prev_warp:-0}" SAVE_IP_PROBE_PORT="$probe_port" \
     WARP_PRIVATE_KEY="${WARP_PRIVATE_KEY:-}" WARP_PEER_PUB="${WARP_PEER_PUB:-}" \
     WARP_ENDPOINT_HOST="${WARP_ENDPOINT_HOST:-}" WARP_ENDPOINT_PORT="${WARP_ENDPOINT_PORT:-}" \
     WARP_ADDR_V4="${WARP_ADDR_V4:-}" WARP_ADDR_V6="${WARP_ADDR_V6:-}" WARP_RESERVED="${WARP_RESERVED:-}" \
@@ -2276,6 +2281,16 @@ if mode == "on":
             rules.append({"domain_suffix": domains, "outbound": "warp-out"})
         route["rules"] = rules
     route["final"] = "warp-out"
+    probe_port = os.environ.get("SAVE_IP_PROBE_PORT", "")
+    if probe_port.isdigit():
+        inbounds = [i for i in cfg.get("inbounds", []) if i.get("tag") != "nyx-saveip-probe"]
+        inbounds.append({"type": "socks", "tag": "nyx-saveip-probe",
+                         "listen": "127.0.0.1", "listen_port": int(probe_port)})
+        cfg["inbounds"] = inbounds
+        rules = [r for r in route.get("rules", [])
+                 if "nyx-saveip-probe" not in (r.get("inbound") or [])]
+        # 探针规则排最前: 即使直连例外含 cloudflare.com, 探针也必须走 warp-out
+        route["rules"] = [{"inbound": ["nyx-saveip-probe"], "outbound": "warp-out"}] + rules
 else:
     route["final"] = "direct"
     if os.environ.get("SAVE_IP_PREV_WARP_VAL") != "1":
@@ -2374,7 +2389,9 @@ EOF
     fi
     cp -f "${WORK_DIR}/singbox.json" "${WORK_DIR}/singbox.json.bak-saveip" 2>/dev/null || true
     SAVE_IP_LAST_ERROR=""
-    if ! save_ip_apply_config on || ! save_ip_restart_singbox; then
+    local probe_port
+    probe_port=$(save_ip_free_port)
+    if ! save_ip_apply_config on "$probe_port" || ! save_ip_restart_singbox; then
         local fail_reason="${SAVE_IP_LAST_ERROR:-未知原因}"
         cp -f "${WORK_DIR}/singbox.json.bak-saveip" "${WORK_DIR}/singbox.json" 2>/dev/null || true
         save_ip_restart_singbox || true
@@ -2383,15 +2400,25 @@ EOF
     fi
     nyx_setting_set "SAVE_IP_ENABLED" "1"
     panel_row "${GREEN}已启用 WARP 全局出站${NC} (直连例外清单仍优先直连)。"
-    # 3. 验证新出口 (失败降级明示, 不回滚已生效配置)
-    if probe=$(save_ip_probe_warp); then
+    # 3. 经主实例临时探针入站验证新出口 (失败降级明示原因, 不回滚已生效配置)
+    local probe_err_file probe_reason=""
+    probe_err_file=$(mktemp 2>/dev/null || echo /dev/null)
+    if [ -n "$probe_port" ] && probe=$(save_ip_probe_warp "$probe_port" 2>"$probe_err_file"); then
         read -r loc warp_flag _ <<EOF
 $probe
 EOF
         panel_row "WARP 出口定位: ${loc} (warp=${warp_flag:-off})"
         [ "$loc" = "CN" ] && panel_row "${YELLOW}注意: WARP 出口仍被判中国大陆, 解锁效果可能不达预期; 可 nyx save-ip --off 恢复。${NC}"
     else
-        panel_row "${YELLOW}WARP 出口验证未完成 (探针失败), 配置已生效; 请用客户端实际访问确认。${NC}"
+        probe_reason=$(tail -n 1 "$probe_err_file" 2>/dev/null)
+        panel_row "${YELLOW}WARP 出口验证未完成 (${probe_reason:-未取得探针端口}), 配置已生效; 请用客户端实际访问确认。${NC}"
+    fi
+    [ "$probe_err_file" != "/dev/null" ] && rm -f "$probe_err_file"
+    # 4. 移除临时探针入站并重启, 恢复常态配置形态
+    if [ -n "$probe_port" ]; then
+        if ! save_ip_remove_probe || ! save_ip_restart_singbox; then
+            panel_row "${YELLOW}提示: 临时探针入站移除或重启未完成 (${SAVE_IP_LAST_ERROR:-未知原因}); 探针仅监听回环, 可稍后重启 sing-box 或重新部署清理。${NC}"
+        fi
     fi
     panel_row "恢复原策略: nyx save-ip --off"
     panel_bottom
