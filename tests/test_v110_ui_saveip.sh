@@ -199,3 +199,39 @@ save_ip_probe_download 1080 "$verify_err" && bad "download all connect fail" || 
 save_ip_http_any 1080 "$verify_err" "https://example.com/" "https://example.net/" && bad "domain all connect fail" || ok "domain all connect fail"
 unset -f curl
 rm -f "$verify_err"
+
+echo "[warp endpoint pick: latency]"
+ping() { case "$*" in *162.159.192.1*) echo "rtt min/avg/max/mdev = 9/10/11/1 ms";; *162.159.193.1*) echo "rtt min/avg/max/mdev = 29/30/31/1 ms";; *162.159.195.1*) echo "rtt min/avg/max/mdev = 49/50/51/1 ms";; *) echo "rtt min/avg/max/mdev = 199/200/201/1 ms";; esac; }
+eq "$(warp_pick_endpoint engage.cloudflareclient.com)" "162.159.192.1 10 200" "pick fastest when clearly better"
+ping() { echo "rtt min/avg/max/mdev = 99/100/101/1 ms"; }
+warp_pick_endpoint engage.cloudflareclient.com >/dev/null && bad "no pick when not clearly better" || ok "no pick when not clearly better"
+ping() { case "$*" in *162.159.193.1*) echo "rtt min/avg/max/mdev = 9/10/11/1 ms";; *) return 1;; esac; }
+eq "$(warp_pick_endpoint engage.cloudflareclient.com)" "162.159.193.1 10 timeout" "pick when hostname ping fails"
+unset -f ping
+# apply on with picked endpoint IP + domain_resolver; off restores prev address
+cat > "$WORK_DIR/singbox.json" <<'EOF2'
+{"inbounds": [], "outbounds": [{"type": "direct", "tag": "direct"}],
+ "endpoints": [{"type": "wireguard", "tag": "warp-out", "peers": [{"address": "engage.cloudflareclient.com", "port": 2408}]}],
+ "route": {"rules": [{"domain_suffix": ["netflix.com"], "outbound": "warp-out"}], "final": "direct"}}
+EOF2
+nyx_setting_set "SAVE_IP_PREV_WARP" "1"
+nyx_setting_set "SAVE_IP_PREV_ENDPOINT" "engage.cloudflareclient.com"
+SAVE_IP_ENDPOINT_IP="162.159.192.1" save_ip_apply_config on && ok "apply on picked endpoint" || bad "apply on picked endpoint"
+python3 - "$WORK_DIR/singbox.json" <<'PYEOF' && ok "picked ip + prefer_ipv4 resolver" || bad "picked ip + resolver"
+import json, sys
+cfg = json.load(open(sys.argv[1]))
+ep = next(e for e in cfg["endpoints"] if e["tag"] == "warp-out")
+assert ep["peers"][0]["address"] == "162.159.192.1"
+assert ep["domain_resolver"] == {"server": "local", "strategy": "prefer_ipv4"}
+PYEOF
+SAVE_IP_ENDPOINT_IP="" save_ip_apply_config off && ok "apply off after pick" || bad "apply off after pick"
+python3 - "$WORK_DIR/singbox.json" <<'PYEOF' && ok "off restores prev endpoint address" || bad "off restores prev endpoint"
+import json, sys
+cfg = json.load(open(sys.argv[1]))
+ep = next(e for e in cfg["endpoints"] if e["tag"] == "warp-out")
+assert ep["peers"][0]["address"] == "engage.cloudflareclient.com"
+PYEOF
+grep -q "延迟可能明显上升" nyx.sh && ok "latency expectation stated" || bad "latency expectation stated"
+
+echo "ui_saveip final: PASS=$PASS FAIL=$FAIL"
+[ "$FAIL" -eq 0 ]
