@@ -52,5 +52,27 @@ grep -q "SUB_PORT" README.md && ok "README 环境变量表含 SUB_PORT" || bad "
 grep -q "发布节奏" README.md && grep -q "发布节奏" CHANGELOG.md \
     && ok "发布节奏声明 README+CHANGELOG" || bad "发布节奏声明 README+CHANGELOG"
 
+
+echo "[validate_sub_port_early 部署前校验]"
+# 存量机场景: 已保存 Reality 443 + SUB 8443, AUTO_MODE 计划 PREFER_443
+printf 'REALITY_VISION=443\nARGO_ENTRY=12001\nSUB_PORT=8443\n' > "$CONF_DIR/ports.env"
+VPS_MODE="1"; NAT_SUB_PORT=""; KEEP_CREDS="1"
+P_REALITY_VISION=1; P_ANYTLS=0; P_REALITY_GRPC=0; P_ARGO=1
+P_HY2=0; P_TUIC=0; P_SS=0; P_SNELL=0; P_MIERU=0; P_SUDOKU=0
+PREFER_443="1"; SUB_PORT_INPUT="443"
+validate_sub_port_early >/dev/null 2>"$WORK_DIR/err" && bad "存量机 SUB_PORT=443+PREFER_443 应部署前报错" || ok "存量机 SUB_PORT=443+PREFER_443 部署前报错"
+grep -q "冲突" "$WORK_DIR/err" && ok "部署前冲突原因明示" || bad "部署前冲突原因明示"
+# 与已保存协议端口冲突 (alloc 子 shell 不回传 USED 的漏检场景)
+SUB_PORT_INPUT="12001"
+validate_sub_port_early >/dev/null 2>&1 && bad "与已保存 Argo 端口冲突应报错" || ok "与已保存 Argo 端口冲突报错"
+# 合法指定与未指定通过
+SUB_PORT_INPUT="8443"; validate_sub_port_early >/dev/null 2>&1 && ok "合法指定端口通过" || bad "合法指定端口通过"
+SUB_PORT_INPUT=""; validate_sub_port_early >/dev/null 2>&1 && ok "未指定通过" || bad "未指定通过"
+SUB_PORT_INPUT="abc"; validate_sub_port_early >/dev/null 2>&1 && bad "非法端口部署前报错" || ok "非法端口部署前报错"
+# 校验位置: deploy_all 中须在 stop_all_services 之前
+vline=$(grep -n "validate_sub_port_early" nyx.sh | tail -n 1 | cut -d: -f1)
+sline=$(grep -n "stop_all_services" nyx.sh | tail -n 1 | cut -d: -f1)
+[ "$vline" -lt "$sline" ] && ok "校验在停旧服务之前" || bad "校验在停旧服务之前 (v=$vline s=$sline)"
+
 echo "convenience: PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" -eq 0 ]
