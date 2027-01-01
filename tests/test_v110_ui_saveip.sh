@@ -93,6 +93,23 @@ cp "$WORK_DIR/singbox.json" "$WORK_DIR/orig2.json"
 ( WARP_PRIVATE_KEY="" save_ip_apply_config on ) 2>/dev/null && bad "on without key rejected" || ok "on without key rejected"
 cmp -s "$WORK_DIR/singbox.json" "$WORK_DIR/orig2.json" && ok "failed apply leaves file untouched" || bad "failed apply leaves file untouched"
 
+echo "[unexported WARP vars + failure reason visible]"
+# 实机路径: ensure_warp_account source warp.env 后变量未 export, apply 必须显式传参
+cat > "$WORK_DIR/singbox.json" <<'EOF'
+{"inbounds": [], "outbounds": [{"type": "direct", "tag": "direct"}], "route": {}}
+EOF
+( export -n WARP_PRIVATE_KEY WARP_PEER_PUB WARP_ADDR_V4 WARP_ADDR_V6 WARP_RESERVED WARP_ENDPOINT_HOST WARP_ENDPOINT_PORT
+  save_ip_apply_config on ) && ok "apply on with unexported WARP vars" || bad "apply on with unexported WARP vars"
+grep -q '"final": "warp-out"' "$WORK_DIR/singbox.json" && ok "unexported apply wrote final" || bad "unexported apply wrote final"
+cat > "$WORK_DIR/singbox.json" <<'EOF'
+{"inbounds": [], "outbounds": [{"type": "direct", "tag": "direct"}], "route": {}}
+EOF
+SAVE_IP_LAST_ERROR=""
+( WARP_PRIVATE_KEY="" save_ip_apply_config on; echo "rc=$? err=$SAVE_IP_LAST_ERROR" > "$WORK_DIR/err.txt" ) 2>/dev/null
+grep -q "rc=1" "$WORK_DIR/err.txt" && ok "missing key rc=1" || bad "missing key rc=1"
+grep -q "WARP 账户信息不完整" "$WORK_DIR/err.txt" && ok "failure reason recorded" || bad "failure reason recorded"
+grep -q "启用失败 (\${fail_reason})" nyx.sh && ok "enable failure prints reason" || bad "enable failure prints reason"
+
 echo "[cmd_save_ip guards]"
 rm -f "$WORK_DIR/singbox.json"
 cmd_save_ip >/dev/null 2>&1 && bad "no config rejected" || ok "no config rejected"
@@ -112,7 +129,13 @@ if grep -qE "救回 ?IP|防封" nyx.sh; then bad "no exaggerated wording"; else 
 
 echo "[menu/usage wiring]"
 grep -q "save-ip)     shift; cmd_save_ip" nyx.sh && ok "CLI route" || bad "CLI route"
-grep -q "16) *$" nyx.sh && ok "menu item 16" || bad "menu item 16"
+grep -q "10) *$" nyx.sh && ok "menu item 10 save-ip" || bad "menu item 10 save-ip"
+grep -q "16) *$" nyx.sh && ok "menu item 16 uninstall" || bad "menu item 16 uninstall"
+grep -qF '10.${NC} 出口救援' nyx.sh && ok "menu label 10 save-ip" || bad "menu label 10 save-ip"
+grep -qF '16.${NC} 彻底卸载' nyx.sh && ok "menu label 16 uninstall" || bad "menu label 16 uninstall"
+grep -qF '11.${NC} 更新核心' nyx.sh && ok "menu label 11 update core" || bad "menu label 11 update core"
+grep -qF '12.${NC} 检查版本' nyx.sh && ok "menu label 12 self-update" || bad "menu label 12 self-update"
+if grep -qE "16\..{0,4}出口救援|12\..{0,4}彻底卸载" nyx.sh; then bad "no stale menu numbers"; else ok "no stale menu numbers"; fi
 grep -q "save-ip \[--off\]" nyx.sh && ok "usage line" || bad "usage line"
 
 echo "ui_saveip: PASS=$PASS FAIL=$FAIL"
