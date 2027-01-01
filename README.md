@@ -185,6 +185,7 @@ nyx uninstall      # 卸载并按台账回滚规则, 输出三段式清理报告
 | `WARP_EXTRA_DOMAINS` | `example.com,foo.bar` | 空（沿用已保存） | 在基础清单外追加走 WARP 的域名后缀；`none` 清空，持久保存 |
 | `WARP_DIRECT_DOMAINS` | `example.com` | 空（沿用已保存） | 直连例外域名后缀，优先级最高；`none` 清空，持久保存 |
 | `SUB_HTTPS` | `1` / `0` | `0` | IP 证书加密订阅开关（需 80 端口可达；失败降级 HTTP 并警告） |
+| `REALITY_DOMAIN` | `node.example.com` / `none` | 空（关） | Reality 自有域名伪装：域名须已解析到本机（仅 DNS，不要开 CDN 代理），证书与本机静态站全自动；任一步失败回退借用 SNI，`none` 关闭 |
 | `KEEP_CREDS` | `1` / `0` | `1` | 重跑部署时是否保留历史端口、密钥与随机填充方案 |
 
 </details>
