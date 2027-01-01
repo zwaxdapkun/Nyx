@@ -13,7 +13,7 @@
 
 **面向普通 Linux VPS 的零域名友好、纯单核极简、默认反指纹、主流客户端兼容的代理部署与运维套件**
 
-[![Version](https://img.shields.io/badge/Version-v1.0.8-7c3aed?style=flat-square)](https://github.com/zwaxdapkun/Nyx/releases)
+[![Version](https://img.shields.io/badge/Version-v1.1.0-7c3aed?style=flat-square)](https://github.com/zwaxdapkun/Nyx/releases)
 [![Core](https://img.shields.io/badge/Core-Sing--box%201.12%2B%20%7C%20Argo-0ea5e9?style=flat-square)](https://github.com/SagerNet/sing-box)
 [![Platform](https://img.shields.io/badge/OS-Debian%20%7C%20Ubuntu%20%7C%20CentOS%20%7C%20Alpine-10b981?style=flat-square)](#)
 [![Arch](https://img.shields.io/badge/Arch-amd64%20%7C%20arm64%20%7C%20armv7%20%7C%20386-f59e0b?style=flat-square)](#)
@@ -36,6 +36,8 @@
 * 📱 **双 YAML 兼容订阅 + 终端安全扫码**：同步输出 **`clash.yaml`**（现代全功能版）与 **`clash-legacy.yaml`**（自动剔除 AnyTLS/Mieru/Sudoku/ECH，解决旧版安卓 Clash Meta 导入即整份报错的痛点）；内置纯 Python 终端二维码（`nyx qr`），无需公网明文 HTTP 订阅即可直接扫码导入。
 * 🧹 **按需模块化与可验证卸载**：未勾选的协议不下载二进制、不放行端口、不拉起进程；原生适配 Sing-box 1.12+ 规范，全组件托管至 `systemd` 开机自启，卸载时按台账撤回防火墙与端口跳跃规则并逐条校验，输出三段式清理报告（已清理 / 保留项及原因 / 清理失败）。
 * 🌐 **WARP 路由解锁（可选，默认关）**：指定域名（流媒体/AI 服务等，清单可自定义）经 Cloudflare WARP 出站，其余流量直连；注册失败自动降级全直连，不影响节点可用性。
+* 🎭 **Reality 自有域名伪装（可选，默认关）**：有自有域名并解析到本机时，Reality 伪装目标可指向本机真实站点（自己的域名、证书与页面，SNI/证书/IP 自洽）；向导与一行流各提示一次，`REALITY_DOMAIN=node.example.com` 预设直接启用，DNS/证书/站点任一步失败自动回退借用 SNI，不阻断部署。本机静态站 ALPN 为 `http/1.1`（无 h2），浏览器直访需 Reality 占 443。
+* 🛟 **出口救援 `nyx save-ip`**：出口 IP 定位异常（被判为中国大陆）时，一键切换 WARP 全局出站，`nyx save-ip --off` 恢复原策略。只改出站、不解决入站被墙；免费 WARP 路由下延迟可能上升数倍，属应急手段；验证失败自动回滚，不留坏配置。
 * 🔒 **IP 证书加密订阅（可选，默认关）**：无域名也可为订阅启用 HTTPS（Let's Encrypt 短效 IP 证书，160 小时自动续期）；签发失败降级明文 HTTP 并强警告，节点不受影响。
 * 💾 **备份与审计**：`nyx backup` / `nyx restore` 打包恢复配置；防火墙变更记入 `/etc/nyx/audit.log`；服务异常退出自动拉起（`Restart=on-failure`）。
 
@@ -153,6 +155,7 @@ nyx sub-off        # 立即关闭订阅服务并撤回订阅端口防火墙规�
 nyx restart        # 重启所有已启用的 Nyx 服务
 nyx update         # 更新核心至 Nyx 锁定的已校验版本 (sha256 校验, 失败自动回滚)
 nyx self-update    # 从 GitHub Release 自更新 (SHA256SUMS 校验, 拒绝降级)
+nyx save-ip        # 出口 IP 定位异常时切换 WARP 全局出站 (--off 恢复原策略)
 nyx outbound       # 一键切换出站优先级 (IPv4优先 / IPv6优先 / 仅IPv4，含校验回滚)
 nyx version        # 查看 Nyx 脚本版本、配置版本与核心组件版本
 nyx install        # 重新选择协议组合 (默认保留原端口与密钥)
@@ -344,6 +347,35 @@ SNI 优选中的 `/24` 同网段扫描会向邻居 IP 发起连接探测，
 </details>
 
 <details>
+<summary><b>自有域名伪装与出口救援</b></summary>
+
+### Reality 自有域名伪装是什么？不开行吗？
+可选功能，默认关，不开就是原来的借用 SNI 模式，默认路径不变。
+有自有域名时，先把子域名 A 记录解析到本机（仅 DNS，不要开 CDN
+代理），部署时在提示处选择启用，或预设
+`REALITY_DOMAIN=node.example.com`。证书签发、本机静态站与 Reality
+配置全自动；DNS 未生效、证书失败等任一步出问题，自动回退借用
+SNI 并明示原因，节点照常部署。关闭用 `REALITY_DOMAIN=none` 重跑。
+已知边界：本机静态站 ALPN 为 `http/1.1`（无 h2）；浏览器直访域名
+需要 Reality 占用 443，非 443 时伪装成立、直访不通属预期。
+
+### 出口 IP 被判为中国大陆（送中）怎么办？
+运行 `nyx save-ip`：诊断当前出口定位后切换 WARP 全局出站并验证
+新出口，`nyx save-ip --off` 恢复原出站策略（直连或原 WARP 分流）。
+只改出站，不解决入站被墙；WARP 出口也可能被判中国大陆或被部分
+服务拒绝，免费 WARP 路由下延迟可能上升数倍，属应急手段、非保证。
+验证失败会自动回滚到操作前配置，节点保持可用。
+
+### 订阅端口能指定吗？能和 HTTPS 同时用吗？
+能。`SUB_PORT=8443` 指定订阅端口，与 `SUB_HTTPS=1` 可组合为
+HTTPS + 指定端口。与 Reality 443 等已占用端口冲突时明确报错中止、
+不自动换端口，且在改动现有节点前校验。未设时随机分配、重装沿用
+已保存端口。NAT 模式下 `NAT_SUB_PORT` 与 `SUB_PORT` 同义，
+双设须一致。
+
+</details>
+
+<details>
 <summary><b>Hysteria2</b></summary>
 
 ### Hysteria2 节点连不上，先查什么？
@@ -385,6 +417,13 @@ sysctl 参数按快照还原、Nyx 目录。保留并在报告明示：系统依
 ## 📋 版本迭代记录
 
 发布节奏：大版本（x.y.0）加功能；小版本（x.y.z）只修严重问题，不加新功能。没有多平台实机抽查不发版。
+
+### `v1.1.0` (2027-01-01)
+* 🎭 **Reality 自有域名伪装（可选，默认关）**：自有域名解析到本机后，Reality 伪装目标指向本机真实站点，SNI/证书/IP 自洽；向导与一行流各提示一次，`REALITY_DOMAIN` 预设优先，DNS/证书/站点全自动，失败回退借用 SNI。doctor 增加只读检查，卸载全清理。静态站 ALPN 为 `http/1.1`。
+* 🛟 **`nyx save-ip` 出口救援**：出口 IP 定位异常（被判为中国大陆）时一键切换 WARP 全局出站，`--off` 恢复原策略；客户端等价验证，失败自动回滚。免费 WARP 下延迟可能上升数倍，属应急手段。
+* 🖥️ **界面优化**：面板分组对齐、菜单编号顺排（1–16，卸载在最后）、窄终端单列不乱版，纯展示层。
+* 🔌 **方便小项**：`SUB_PORT` 指定订阅端口并与 `SUB_HTTPS` 正交组合，冲突在改动节点前报错；doctor 警告/失败均带下一步建议；面板/info 客户端提示一行（有限测试口径）。
+* 🛠️ **WARP endpoint 修复**：注册响应主机名带端口导致 warp-out 连不上，解析与存量配置生成均已清洗，存量账户不用重新注册；瘦身第一批与 shellcheck 增量检查入 CI，默认路径金样不变。
 
 ### `v1.0.8` (2026-12-25)
 * 🛠️ **自更新原子替换（严重问题修复）**：`nyx self-update` 成功提示后出现函数碎片报错，根因为原地覆盖正在运行的脚本自身。现改为同目录临时文件原子重命名替换，成功后立即退出并提示重新运行 `nyx`；`install_self_cli` 的复制与下载路径一并改为原子替换，并新增模拟自更新替换自身的回归测试。v1.0 冻结后仅修此严重问题，不加新功能。
