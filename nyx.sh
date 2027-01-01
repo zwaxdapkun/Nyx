@@ -2507,15 +2507,38 @@ stop_reality_own_site() {
     fi
 }
 
-# 本机站健康检查: 经回环以域名 SNI 访问, 校验 TLS 与页面响应
+# 本机站健康检查: 经回环以域名 SNI 做 TLS 握手并取页面, 部署与 doctor 共用。
+# 用 python3 直连而非 curl: 与静态站同运行时, 不受 curl 配置/代理环境影响;
+# 回环探针不验证书链 (证书有效性由 doctor 证书项单独检查), 但须完成握手拿到响应。
+# $1=域名 $2=端口 $3=尝试次数 (默认 5)
 reality_own_site_ok() {
-    local domain="$1" port="$2"
-    for _ in 1 2 3 4 5; do
-        if curl -sk --noproxy '*' --max-time 3 --resolve "${domain}:${port}:127.0.0.1" \
-                "https://${domain}:${port}/" 2>/dev/null | grep -q "Welcome"; then
+    local domain="$1" port="$2" tries="${3:-5}" i
+    for i in $(seq 1 "$tries"); do
+        if python3 - "$domain" "$port" <<'PYEOF' >/dev/null 2>&1
+import socket, ssl, sys
+domain, port = sys.argv[1], int(sys.argv[2])
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+ctx.set_alpn_protocols(["http/1.1"])
+try:
+    with socket.create_connection(("127.0.0.1", port), timeout=2) as raw:
+        with ctx.wrap_socket(raw, server_hostname=domain) as tls:
+            tls.sendall(f"GET / HTTP/1.1\r\nHost: {domain}\r\nConnection: close\r\n\r\n".encode())
+            data = b""
+            while len(data) < 65536:
+                chunk = tls.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+except Exception:
+    sys.exit(1)
+sys.exit(0 if b" 200 " in data.split(b"\r\n", 1)[0] and b"Welcome" in data else 1)
+PYEOF
+        then
             return 0
         fi
-        sleep 0.6
+        [ "$i" -lt "$tries" ] && sleep 0.6
     done
     return 1
 }
@@ -2652,8 +2675,7 @@ EOF
     local site_port=""
     [ -f "${CONF_DIR}/ports.env" ] && site_port=$(grep "^REALITY_OWN_SITE=" "${CONF_DIR}/ports.env" 2>/dev/null | tail -n 1 | cut -d= -f2 | tr -d ' \r\n')
     if [ -n "$domain" ] && [[ "$site_port" =~ ^[0-9]+$ ]]; then
-        if curl -sk --noproxy '*' --max-time 3 --resolve "${domain}:${site_port}:127.0.0.1" \
-                "https://${domain}:${site_port}/" 2>/dev/null | grep -q "Welcome"; then
+        if reality_own_site_ok "$domain" "$site_port" 3; then
             doctor_report pass "本机静态站响应正常 (127.0.0.1:${site_port})"
         else
             doctor_report fail "本机静态站无响应 (127.0.0.1:${site_port}); 下一步: systemctl status nyx-site 查看原因"
