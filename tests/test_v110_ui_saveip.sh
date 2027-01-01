@@ -180,3 +180,22 @@ grep -q "验证失败即回滚" nyx.sh && ok "probe fail rollback logic" || bad 
 grep -q "客户端等价验证失败" nyx.sh && ok "client-equivalent probe checks" || bad "client-equivalent probe checks"
 grep -q "save_ip_probe_udp_dns" nyx.sh && ok "udp dns probe present" || bad "udp dns probe present"
 grep -q "hijack-dns" nyx.sh && ok "dns hijack rule present" || bad "dns hijack rule present"
+
+echo "[save-ip verify targets: status code is not failure]"
+grep -q "save_ip_probe_download" nyx.sh && ok "download multi-target helper" || bad "download multi-target helper"
+grep -q "proof.ovh.net" nyx.sh && ok "download range fallback target" || bad "download range fallback target"
+grep -q "example.net" nyx.sh && ok "domain fallback target" || bad "domain fallback target"
+grep -q "1.0.0.1/cdn-cgi/trace" nyx.sh && ok "ip fallback target" || bad "ip fallback target"
+grep -q '"8.8.8.8"' nyx.sh && ok "udp dns fallback target" || bad "udp dns fallback target"
+# 403 响应证明通路通, 不得判失败; 全部连接失败才失败 (curl 打桩)
+verify_err=$(mktemp)
+curl() { echo "403 100"; return 0; }
+save_ip_probe_download 1080 "$verify_err" && ok "download 403 response passes" || bad "download 403 response passes"
+save_ip_http_any 1080 "$verify_err" "https://example.com/" && ok "domain 403 response passes" || bad "domain 403 response passes"
+curl() { echo "206 262144"; return 0; }
+save_ip_probe_download 1080 "$verify_err" && ok "download range full passes" || bad "download range full passes"
+curl() { echo "curl: (7) Failed to connect" >&2; return 7; }
+save_ip_probe_download 1080 "$verify_err" && bad "download all connect fail" || ok "download all connect fail"
+save_ip_http_any 1080 "$verify_err" "https://example.com/" "https://example.net/" && bad "domain all connect fail" || ok "domain all connect fail"
+unset -f curl
+rm -f "$verify_err"
