@@ -2179,14 +2179,80 @@ save_ip_probe_warp() {
         echo "$SAVE_IP_PROBE_ERROR" >&2
         rm -f "$err_file"; return 1
     fi
-    rm -f "$err_file"
     out=$(printf '%s' "$out" | save_ip_parse_trace)
     if [ -z "$out" ]; then
+        rm -f "$err_file"
         SAVE_IP_PROBE_ERROR="trace 响应缺少 loc 字段"
         echo "$SAVE_IP_PROBE_ERROR" >&2
         return 1
     fi
+    # 客户端等价验证: trace 通不等于节点可用。客户端流量含非 Cloudflare 域名、
+    # IP 字面目标、UDP DNS 与较大响应, 任一不通都会表现为节点全挂, 须逐项验。
+    local check_name check_url
+    for check_name in domain ip download; do
+        case "$check_name" in
+            domain)   check_url="https://example.com/" ;;
+            ip)       check_url="https://1.1.1.1/cdn-cgi/trace" ;;
+            download) check_url="https://speed.cloudflare.com/__down?bytes=262144" ;;
+        esac
+        if ! curl -fsS --connect-timeout 3 --max-time 10 \
+            --socks5-hostname "127.0.0.1:${port}" "$check_url" \
+            -o /dev/null 2>"$err_file"; then
+            SAVE_IP_PROBE_ERROR="客户端等价验证失败 (${check_name}): $(tail -n 1 "$err_file" 2>/dev/null)"
+            echo "$SAVE_IP_PROBE_ERROR" >&2
+            rm -f "$err_file"; return 1
+        fi
+    done
+    rm -f "$err_file"
+    if ! save_ip_probe_udp_dns "$port"; then
+        echo "$SAVE_IP_PROBE_ERROR" >&2
+        return 1
+    fi
     echo "$out"
+}
+
+# 经临时 socks 入站做一次 UDP DNS 查询 (客户端 DNS 常走节点 UDP, TCP 探针覆盖不到)
+save_ip_probe_udp_dns() {
+    local port="$1"
+    SAVE_IP_PROBE_ERROR=""
+    python3 - "$port" <<'PYEOF' 2>/dev/null
+import socket, struct, sys
+port = int(sys.argv[1])
+# SOCKS5 UDP ASSOCIATE
+s = socket.create_connection(("127.0.0.1", port), timeout=5)
+s.sendall(b"\x05\x01\x00")
+if s.recv(2) != b"\x05\x00":
+    sys.exit(1)
+s.sendall(b"\x05\x03\x00\x01\x00\x00\x00\x00\x00\x00")
+resp = s.recv(262)
+if len(resp) < 10 or resp[1] != 0:
+    sys.exit(1)
+atyp = resp[3]
+if atyp == 1:
+    relay = (socket.inet_ntoa(resp[4:8]), struct.unpack(">H", resp[8:10])[0])
+elif atyp == 4:
+    relay = (socket.inet_ntop(socket.AF_INET6, resp[4:20]), struct.unpack(">H", resp[20:22])[0])
+else:
+    sys.exit(1)
+# DNS 查询 example.com A, 目标 1.1.1.1:53
+qname = b"".join(bytes([len(x)]) + x.encode() for x in "example.com".split(".")) + b"\x00"
+dns = struct.pack(">HHHHHH", 0x4e59, 0x0100, 1, 0, 0, 0) + qname + struct.pack(">HH", 1, 1)
+pkt = b"\x00\x00\x00\x01" + socket.inet_aton("1.1.1.1") + struct.pack(">H", 53) + dns
+u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+u.settimeout(5)
+u.sendto(pkt, relay)
+data, _ = u.recvfrom(2048)
+# SOCKS UDP 头 10 字节 + DNS 头: 校验 ID 与回答数
+if len(data) < 22 or data[10:12] != b"\x4e\x59":
+    sys.exit(1)
+ancount = struct.unpack(">H", data[16:18])[0]
+sys.exit(0 if ancount > 0 else 1)
+PYEOF
+    if [ $? -ne 0 ]; then
+        SAVE_IP_PROBE_ERROR="客户端等价验证失败 (udp-dns): 经节点 UDP DNS 查询无响应"
+        return 1
+    fi
+    return 0
 }
 
 # 移除临时探针入站与探针路由规则 (验证后调用, 随后需重启 sing-box)
@@ -2283,6 +2349,12 @@ if mode == "on":
             rules.append({"domain_suffix": domains, "outbound": "warp-out"})
         route["rules"] = rules
     route["final"] = "warp-out"
+    # 客户端目标域名在服务端解析: direct 出站有 prefer_ipv4 策略而 warp-out 没有,
+    # AAAA 优先经 WARP v6 出站会全挂 (探针的 Cloudflare 域名恰好走通, 掩盖问题)。
+    route["default_domain_resolver"] = {"server": "local", "strategy": "prefer_ipv4"}
+    rules = [r for r in route.get("rules", []) if r.get("action") != "hijack-dns"]
+    # 客户端 UDP DNS 劫持到本机解析器, 不经 WARP UDP 转发
+    route["rules"] = [{"port": 53, "action": "hijack-dns"}] + rules
     probe_port = os.environ.get("SAVE_IP_PROBE_PORT", "")
     if probe_port.isdigit():
         inbounds = [i for i in cfg.get("inbounds", []) if i.get("tag") != "nyx-saveip-probe"]
@@ -2295,6 +2367,9 @@ if mode == "on":
         route["rules"] = [{"inbound": ["nyx-saveip-probe"], "outbound": "warp-out"}] + rules
 else:
     route["final"] = "direct"
+    route["default_domain_resolver"] = "local"
+    if "rules" in route:
+        route["rules"] = [r for r in route["rules"] if r.get("action") != "hijack-dns"]
     if os.environ.get("SAVE_IP_PREV_WARP_VAL") != "1":
         cfg["endpoints"] = [e for e in endpoints if e.get("tag") != "warp-out"]
         if not cfg["endpoints"]:
@@ -5276,11 +5351,13 @@ cfg = {
         }
     ],
     "route": {
-        "default_domain_resolver": "local"
+        "default_domain_resolver": {"server": "local", "strategy": ob_strat}
     }
 }
 if endpoints:
     cfg["endpoints"] = endpoints
+    if flag("warp_global"):
+        route_rules = [{"port": 53, "action": "hijack-dns"}] + route_rules
     cfg["route"]["rules"] = route_rules
     cfg["route"]["final"] = "warp-out" if flag("warp_global") else "direct"
 
