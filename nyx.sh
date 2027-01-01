@@ -2509,8 +2509,8 @@ stop_reality_own_site() {
 
 # 本机站健康检查: 经回环以域名 SNI 访问, 校验 TLS 与页面响应
 reality_own_site_ok() {
-    local domain="$1" port="$2" i
-    for i in 1 2 3 4 5; do
+    local domain="$1" port="$2"
+    for _ in 1 2 3 4 5; do
         if curl -sk --noproxy '*' --max-time 3 --resolve "${domain}:${port}:127.0.0.1" \
                 "https://${domain}:${port}/" 2>/dev/null | grep -q "Welcome"; then
             return 0
