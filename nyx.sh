@@ -2124,7 +2124,7 @@ EOF
 # --- nyx save-ip 出口救援 (v1.1.0) ---
 # 定义: 出口 IP 定位被判中国大陆 (解锁/访问异常) 时, 一键切换 WARP 全局出站
 # (sing-box 路由 final 指向 warp-out)。只改出站, 不解决入站被墙; WARP 出口本身
-# 也可能被判中国大陆或被部分服务拒绝, 速度可能下降, 属应急手段, 非保证。
+# 也可能被判中国大陆或被部分服务拒绝, 速度可能下降、延迟可能明显上升 (实测可达数倍), 属应急手段, 非保证。
 # 原状态 (WARP 分流开关/端点是否存在) 保存于 settings, --off 恢复。
 
 # 解析 save-ip 开关: 显式变量 > 已保存设置 > 默认关
@@ -2144,6 +2144,30 @@ resolve_save_ip() {
 save_ip_parse_trace() {
     awk -F= '/^loc=/{loc=$2} /^warp=/{warp=$2} /^ip=/{ip=$2}
              END { if (loc != "") printf "%s %s %s", loc, warp, ip }'
+}
+
+# WARP endpoint 优选: engage 主机名 anycast 落点由 DNS/BGP 决定, 解析到远端 PoP 时
+# 全局出站延迟可达数倍。启用 save-ip 时对官方 ingress 段候选 IP 做 ICMP 测速,
+# 明显更快 (>20ms) 才改用候选 IP; 测速失败保持主机名。ICMP 不等同 UDP 隧道质量,
+# 只作落点距离的粗筛, 启用后仍有等价验证 + 失败回滚兜底。
+warp_ping_avg() {
+    ping -c 2 -W 1 -q "$1" 2>/dev/null | awk -F/ '/^(rtt|round-trip)/ {print $5; exit}'
+}
+warp_pick_endpoint() {
+    local host="${1:-engage.cloudflareclient.com}" base best_ip="" best_ms="" ms ip
+    base=$(warp_ping_avg "$host")
+    for ip in 162.159.193.1 162.159.192.1 162.159.195.1; do
+        ms=$(warp_ping_avg "$ip")
+        [ -n "$ms" ] || continue
+        if [ -z "$best_ms" ] || awk -v a="$ms" -v b="$best_ms" 'BEGIN{exit !(a<b)}'; then
+            best_ms="$ms"; best_ip="$ip"
+        fi
+    done
+    [ -n "$best_ip" ] || return 1
+    if [ -z "$base" ] || awk -v a="$best_ms" -v b="$base" 'BEGIN{exit !(a+20<b)}'; then
+        echo "$best_ip $best_ms ${base:-timeout}"; return 0
+    fi
+    return 1
 }
 
 # 诊断当前直连出口定位; 输出 "loc warp ip", 失败返回 1 (调用方降级明示, 不阻断)
@@ -2360,6 +2384,7 @@ save_ip_apply_config() {
     local err_file rc=0
     err_file=$(mktemp) || return 1
     SAVE_IP_MODE="$mode" SAVE_IP_PREV_WARP_VAL="${prev_warp:-0}" SAVE_IP_PROBE_PORT="$probe_port" \
+    SAVE_IP_ENDPOINT_IP="${SAVE_IP_ENDPOINT_IP:-}" SAVE_IP_PREV_ENDPOINT="$(nyx_setting_get SAVE_IP_PREV_ENDPOINT)" \
     WARP_PRIVATE_KEY="${WARP_PRIVATE_KEY:-}" WARP_PEER_PUB="${WARP_PEER_PUB:-}" \
     WARP_ENDPOINT_HOST="${WARP_ENDPOINT_HOST:-}" WARP_ENDPOINT_PORT="${WARP_ENDPOINT_PORT:-}" \
     WARP_ADDR_V4="${WARP_ADDR_V4:-}" WARP_ADDR_V6="${WARP_ADDR_V6:-}" WARP_RESERVED="${WARP_RESERVED:-}" \
@@ -2400,6 +2425,7 @@ if mode == "on":
         if reserved:
             peer["reserved"] = reserved
         endpoints.append({"type": "wireguard", "tag": "warp-out", "mtu": 1280,
+                          "domain_resolver": {"server": "local", "strategy": "prefer_ipv4"},
                           "address": addrs, "private_key": os.environ["WARP_PRIVATE_KEY"],
                           "peers": [peer]})
         cfg["endpoints"] = endpoints
@@ -2413,6 +2439,14 @@ if mode == "on":
         if domains:
             rules.append({"domain_suffix": domains, "outbound": "warp-out"})
         route["rules"] = rules
+    # endpoint 优选 IP (save-ip 启用时测速选出) 与解析策略: 避免主机名解析到
+    # IPv6/远端 PoP 拉高全局出站延迟; 原地址由 shell 保存, --off 恢复
+    ep_ip = os.environ.get("SAVE_IP_ENDPOINT_IP", "")
+    for e in endpoints:
+        if e.get("tag") == "warp-out":
+            e.setdefault("domain_resolver", {"server": "local", "strategy": "prefer_ipv4"})
+            if ep_ip and e.get("peers"):
+                e["peers"][0]["address"] = ep_ip
     route["final"] = "warp-out"
     # 客户端目标域名在服务端解析: direct 出站有 prefer_ipv4 策略而 warp-out 没有,
     # AAAA 优先经 WARP v6 出站会全挂 (探针的 Cloudflare 域名恰好走通, 掩盖问题)。
@@ -2435,6 +2469,11 @@ else:
     route["default_domain_resolver"] = "local"
     if "rules" in route:
         route["rules"] = [r for r in route["rules"] if r.get("action") != "hijack-dns"]
+    prev_ep = os.environ.get("SAVE_IP_PREV_ENDPOINT", "")
+    if prev_ep:
+        for e in endpoints:
+            if e.get("tag") == "warp-out" and e.get("peers"):
+                e["peers"][0]["address"] = prev_ep
     if os.environ.get("SAVE_IP_PREV_WARP_VAL") != "1":
         cfg["endpoints"] = [e for e in endpoints if e.get("tag") != "warp-out"]
         if not cfg["endpoints"]:
@@ -2479,7 +2518,7 @@ cmd_save_ip() {
     local arg="${1:-}"
     panel_top "Nyx 出口救援 (save-ip)"
     panel_row "出口 IP 定位异常（被判为中国大陆）时，一键切换 WARP 全局出站。"
-    panel_row "${DIM}只改出站, 不解决入站被墙; WARP 出口也可能被判中国大陆或被部分服务拒绝, 速度可能下降, 属应急手段, 非保证。${NC}"
+    panel_row "${DIM}只改出站, 不解决入站被墙; WARP 出口也可能被判中国大陆或被部分服务拒绝, 速度可能下降、延迟可能明显上升 (实测可达数倍), 属应急手段, 非保证。${NC}"
     if [ ! -f "${WORK_DIR}/singbox.json" ]; then
         echo -e "  ${RED}尚未部署 sing-box 配置, 请先运行 nyx install。${NC}"
         panel_bottom; return 1
@@ -2528,6 +2567,18 @@ EOF
     if ! ensure_warp_account; then
         echo -e "  ${RED}WARP 账户注册失败, 未做任何更改 (节点不受影响, 可稍后重试)。${NC}"
         panel_bottom; return 1
+    fi
+    # endpoint 优选 (失败保持主机名, 不阻断); 原 peer 地址保存供 --off 恢复
+    SAVE_IP_ENDPOINT_IP=""
+    local pick pick_ip pick_ms base_ms prev_ep
+    prev_ep=$(python3 -c "import json,sys; cfg=json.load(open(sys.argv[1])); print(next((e['peers'][0]['address'] for e in cfg.get('endpoints',[]) if e.get('tag')=='warp-out' and e.get('peers')), ''))" "${WORK_DIR}/singbox.json" 2>/dev/null)
+    nyx_setting_set "SAVE_IP_PREV_ENDPOINT" "$prev_ep"
+    if pick=$(warp_pick_endpoint "${WARP_ENDPOINT_HOST:-engage.cloudflareclient.com}"); then
+        read -r pick_ip pick_ms base_ms <<EOF
+$pick
+EOF
+        SAVE_IP_ENDPOINT_IP="$pick_ip"
+        panel_row "WARP endpoint 优选: ${pick_ip} (${pick_ms}ms, 主机名落点 ${base_ms}ms)"
     fi
     cp -f "${WORK_DIR}/singbox.json" "${WORK_DIR}/singbox.json.bak-saveip" 2>/dev/null || true
     SAVE_IP_LAST_ERROR=""
@@ -5377,6 +5428,7 @@ if flag("warp_active") and os.environ.get("WARP_PRIVATE_KEY"):
         "type": "wireguard",
         "tag": "warp-out",
         "mtu": 1280,
+        "domain_resolver": {"server": "local", "strategy": "prefer_ipv4"},
         "address": warp_addrs,
         "private_key": os.environ["WARP_PRIVATE_KEY"],
         "peers": [peer],
