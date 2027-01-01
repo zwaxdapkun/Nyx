@@ -126,5 +126,16 @@ grep -q 'reality_own_domain=$(manifest_get "REALITY_OWN_DOMAIN")' nyx.sh \
     && ok "uninstall reads manifest" || bad "uninstall reads manifest"
 grep -q 'nyx-site' nyx.sh && ok "site unit wired" || bad "site unit wired"
 
+echo "[site probe construction]"
+probe_body=$(sed -n '/^reality_own_site_ok()/,/^}/p' nyx.sh)
+case "$probe_body" in *curl*) bad "probe does not depend on curl" ;; *) ok "probe does not depend on curl" ;; esac
+has "$probe_body" "server_hostname=domain" "probe sends domain SNI"
+has "$probe_body" "127.0.0.1" "probe connects loopback"
+has "$probe_body" "CERT_NONE" "probe loopback skips chain verify"
+grep -q 'reality_own_site_ok "$domain" "$site_port" 3' nyx.sh \
+    && ok "doctor reuses site probe with retry" || bad "doctor reuses site probe with retry"
+reality_own_site_ok "node.example.com" "1" 1 \
+    && bad "probe fails on closed port" || ok "probe fails on closed port"
+
 echo "reality-own: PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" -eq 0 ]
