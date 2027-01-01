@@ -238,6 +238,7 @@ nyx uninstall      # Uninstall with ledger-based rollback and a three-part clean
 | `WARP_EXTRA_DOMAINS` | `example.com,foo.bar` | empty (keeps saved) | Extra domain suffixes routed via WARP on top of the base list; `none` clears; persisted |
 | `WARP_DIRECT_DOMAINS` | `example.com` | empty (keeps saved) | Direct-egress exceptions, highest priority; `none` clears; persisted |
 | `SUB_HTTPS` | `1` / `0` | `0` | IP-certificate HTTPS subscription (needs port 80 reachable; falls back to HTTP with a warning) |
+| `REALITY_DOMAIN` | `node.example.com` / `none` | empty (off) | Reality own-domain camouflage: the domain must resolve to this host (DNS only, no CDN proxy); certificate and local static site are automated, any failure falls back to a borrowed SNI; `none` disables |
 | `KEEP_CREDS` | `1` / `0` | `1` | Keep existing ports, credentials, and padding scheme when re-running deployment |
 
 </details>
