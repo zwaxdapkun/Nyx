@@ -10,7 +10,40 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Install shellcheck
         run: sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
       - name: Run regression tests
         run: bash tests/run_tests.sh
+      - name: Shellcheck changed lines (PR, warning level)
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          python3 - <<'PYEOF'
+          import os, re, subprocess, sys
+          base = "origin/" + os.environ["BASE_REF"]
+          diff = subprocess.check_output(
+              ["git", "diff", "-U0", base + "...HEAD", "--", "*.sh"], text=True)
+          changed, cur = {}, None
+          for line in diff.splitlines():
+              if line.startswith("+++ b/"):
+                  cur = line[6:]; changed.setdefault(cur, set())
+              elif line.startswith("@@") and cur:
+                  m = re.search(r"\+(\d+)(?:,(\d+))?", line)
+                  start, cnt = int(m.group(1)), int(m.group(2) or 1)
+                  changed[cur].update(range(start, start + cnt))
+          files = [f for f in changed if os.path.exists(f)]
+          if not files:
+              print("no shell changes"); sys.exit(0)
+          out = subprocess.run(["shellcheck", "-S", "warning", "--format=gcc"] + files,
+                               capture_output=True, text=True).stdout
+          hits = []
+          for line in out.splitlines():
+              m = re.match(r"(.+?):(\d+):\d+: (?:warning|error):", line)
+              if m and int(m.group(2)) in changed.get(m.group(1), set()):
+                  hits.append(line)
+          print("\n".join(hits) if hits else "shellcheck changed lines: clean")
+          sys.exit(1 if hits else 0)
+          PYEOF

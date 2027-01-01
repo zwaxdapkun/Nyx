@@ -47,6 +47,9 @@ bash tests/test_v107.sh || fail=1
 echo "== v1.0.8 self-update atomic replace =="
 bash tests/test_v108.sh || fail=1
 
+echo "== v1.1.0 slim batch1 helpers =="
+bash tests/test_v110_slim.sh || fail=1
+
 echo "== wording audit =="
 bash tests/test_wording.sh || fail=1
 
