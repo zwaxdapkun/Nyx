@@ -54,9 +54,34 @@ NC='\033[0m'
 # 面板边框 (纯展示; 标题与底边宽度由调用方决定, 输出与原内联写法一致)
 panel_top() { echo -e "${BRAND}╭─ $1${NC}"; }
 panel_bottom() {
-    local dashes=""
-    printf -v dashes '%*s' "${1:-70}" ''
+    local dashes="" width="${1:-70}"
+    # 窄终端收窄底边, 避免折行乱版 (纯展示)
+    local tw; tw=$(term_width)
+    [ "$width" -ge "$tw" ] && width=$((tw - 1))
+    printf -v dashes '%*s' "$width" ''
     echo -e "${DIM}╰${dashes// /─}${NC}"
+}
+
+# 终端宽度 (列): COLUMNS > tput > 80; 下限 40 上限 100
+term_width() {
+    local w="${COLUMNS:-}"
+    [[ "$w" =~ ^[0-9]+$ ]] || w=$(tput cols 2>/dev/null || echo 80)
+    [[ "$w" =~ ^[0-9]+$ ]] || w=80
+    [ "$w" -lt 40 ] && w=40
+    [ "$w" -gt 100 ] && w=100
+    echo "$w"
+}
+
+# 面板行: 左侧竖线 + 两空格缩进, 全面板统一
+panel_row() { echo -e "${DIM}│${NC}  $1"; }
+
+# 状态图标统一: on=绿圆点 off=灰空心 warn=黄三角
+status_icon() {
+    case "$1" in
+        on)   printf '%s' "${GREEN}●${NC}" ;;
+        warn) printf '%s' "${YELLOW}▲${NC}" ;;
+        *)    printf '%s' "${DIM}○${NC}" ;;
+    esac
 }
 
 # ------------------------------------------------------------------------------
@@ -90,13 +115,17 @@ WARP_UNLOCK="${WARP_UNLOCK:-}"             # 1 | 0 WARP 路由解锁 (空=沿用
 WARP_UNLOCK_DOMAINS="${WARP_UNLOCK_DOMAINS:-}" # 逗号分隔域名后缀, 空=内置解锁清单 (整表覆盖基础清单)
 WARP_EXTRA_DOMAINS="${WARP_EXTRA_DOMAINS:-}"   # 基础清单外追加走 WARP 的域名后缀 (空=沿用已保存, none=清空)
 WARP_DIRECT_DOMAINS="${WARP_DIRECT_DOMAINS:-}" # 直连例外域名后缀, 优先级最高 (空=沿用已保存, none=清空)
+SAVE_IP="${SAVE_IP:-}"                       # 1 | 0 出口救援 WARP 全局出站 (空=沿用现状态, 默认 0)
 NYX_SKIP_PREFLIGHT="${NYX_SKIP_PREFLIGHT:-0}" # 1=跳过部署前体检 (只读检测, 默认执行)
 
 # ------------------------------------------------------------------------------
 # 品牌横幅、分割线与基础工具
 # ------------------------------------------------------------------------------
 print_divider() {
-    echo -e "${DIM}────────────────────────────────────────────────────────────────────────${NC}"
+    local dashes="" width
+    width=$(term_width); [ "$width" -gt 72 ] && width=72
+    printf -v dashes '%*s' "$width" ''
+    echo -e "${DIM}${dashes// /─}${NC}"
 }
 
 print_banner() {
@@ -2091,6 +2120,256 @@ EOF
     echo "基础 ${wc_base} / 追加 ${wc_extra} / 直连例外 ${wc_direct}"
 }
 
+
+# --- nyx save-ip 出口救援 (v1.1.0) ---
+# 定义: 出口 IP 定位被判中国大陆 (解锁/访问异常) 时, 一键切换 WARP 全局出站
+# (sing-box 路由 final 指向 warp-out)。只改出站, 不解决入站被墙; WARP 出口本身
+# 也可能被判中国大陆或被部分服务拒绝, 速度可能下降, 属应急手段, 非保证。
+# 原状态 (WARP 分流开关/端点是否存在) 保存于 settings, --off 恢复。
+
+# 解析 save-ip 开关: 显式变量 > 已保存设置 > 默认关
+resolve_save_ip() {
+    if [ "$SAVE_IP" = "1" ] || [ "$SAVE_IP" = "0" ]; then
+        echo "$SAVE_IP"; return 0
+    fi
+    local saved
+    saved=$(nyx_setting_get "SAVE_IP_ENABLED")
+    if [ "$saved" = "1" ] || [ "$saved" = "0" ]; then
+        echo "$saved"; return 0
+    fi
+    echo "0"
+}
+
+# 解析 Cloudflare trace 输出 (stdin) 为 "loc warp ip"; 缺字段输出空
+save_ip_parse_trace() {
+    awk -F= '/^loc=/{loc=$2} /^warp=/{warp=$2} /^ip=/{ip=$2}
+             END { if (loc != "") printf "%s %s %s", loc, warp, ip }'
+}
+
+# 诊断当前直连出口定位; 输出 "loc warp ip", 失败返回 1 (调用方降级明示, 不阻断)
+save_ip_probe_direct() {
+    local out
+    out=$(curl -fsS --connect-timeout 5 --max-time 10 \
+        "https://www.cloudflare.com/cdn-cgi/trace" 2>/dev/null) || return 1
+    out=$(printf '%s' "$out" | save_ip_parse_trace)
+    [ -n "$out" ] || return 1
+    echo "$out"
+}
+
+# 经 WARP 验证新出口: 临时 sing-box socks 入站 + warp-out 全局出站查 trace。
+# 需已 ensure_warp_account 导出 WARP_*; 输出同上, 失败返回 1 (降级明示)。
+save_ip_probe_warp() {
+    [ -x "${WORK_DIR}/sing-box" ] && [ -n "${WARP_PRIVATE_KEY:-}" ] || return 1
+    local tmpdir port pid out tries=0
+    tmpdir=$(mktemp -d) || return 1
+    port=$(python3 -c "import random; print(random.randint(20000, 55000))" 2>/dev/null || echo 18080)
+    WARP_PROBE_PORT="$port" python3 - > "${tmpdir}/probe.json" <<'PYEOF' || { rm -rf "$tmpdir"; return 1; }
+import json, os
+addrs = [os.environ["WARP_ADDR_V4"] + "/32"]
+if os.environ.get("WARP_ADDR_V6"):
+    addrs.append(os.environ["WARP_ADDR_V6"] + "/128")
+peer = {
+    "address": os.environ.get("WARP_ENDPOINT_HOST") or "engage.cloudflareclient.com",
+    "port": int(os.environ.get("WARP_ENDPOINT_PORT") or 2408),
+    "public_key": os.environ["WARP_PEER_PUB"],
+    "allowed_ips": ["0.0.0.0/0", "::/0"],
+    "persistent_keepalive_interval": 25,
+}
+reserved = [int(x) for x in os.environ.get("WARP_RESERVED", "").split(",") if x.strip().isdigit()]
+if reserved:
+    peer["reserved"] = reserved
+cfg = {
+    "log": {"level": "error"},
+    "inbounds": [{"type": "socks", "tag": "probe-in",
+                  "listen": "127.0.0.1", "listen_port": int(os.environ["WARP_PROBE_PORT"])}],
+    "endpoints": [{"type": "wireguard", "tag": "warp-out", "mtu": 1280,
+                   "address": addrs, "private_key": os.environ["WARP_PRIVATE_KEY"],
+                   "peers": [peer]}],
+    "outbounds": [{"type": "direct", "tag": "direct"}],
+    "route": {"final": "warp-out"},
+}
+print(json.dumps(cfg))
+PYEOF
+    "${WORK_DIR}/sing-box" run -c "${tmpdir}/probe.json" >/dev/null 2>&1 &
+    pid=$!
+    out=""
+    while [ $tries -lt 10 ]; do
+        sleep 1
+        out=$(curl -fsS --connect-timeout 3 --max-time 8 \
+            --socks5-hostname "127.0.0.1:${port}" \
+            "https://www.cloudflare.com/cdn-cgi/trace" 2>/dev/null) && break
+        out=""; tries=$((tries + 1))
+    done
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    rm -rf "$tmpdir"
+    [ -n "$out" ] || return 1
+    out=$(printf '%s' "$out" | save_ip_parse_trace)
+    [ -n "$out" ] || return 1
+    echo "$out"
+}
+
+# 把 save-ip 状态应用到 singbox.json: $1=on|off
+# on: 确保 warp-out 端点与分流规则存在 (缺失则注入), route.final=warp-out
+# off: route.final=direct; 原状态无 WARP 分流时移除端点与规则, 恢复原配置形态
+# 依赖 WARP_* (on 且端点缺失时) 与保存清单; 失败返回 1 且不改原文件 (临时文件校验后替换)
+save_ip_apply_config() {
+    local mode="$1" cfg_file="${WORK_DIR}/singbox.json"
+    [ -f "$cfg_file" ] || return 1
+    local prev_warp
+    prev_warp=$(nyx_setting_get "SAVE_IP_PREV_WARP")
+    SAVE_IP_MODE="$mode" SAVE_IP_PREV_WARP_VAL="${prev_warp:-0}" \
+    WARP_DOMAINS_SAVED="$(nyx_setting_get WARP_BASE_DOMAINS)" \
+    WARP_EXTRA_SAVED="$(nyx_setting_get WARP_EXTRA_DOMAINS)" \
+    WARP_DIRECT_SAVED="$(nyx_setting_get WARP_DIRECT_DOMAINS)" \
+    python3 - "$cfg_file" <<'PYEOF'
+import json, os, sys
+path = sys.argv[1]
+cfg = json.load(open(path, encoding="utf-8"))
+mode = os.environ["SAVE_IP_MODE"]
+route = cfg.setdefault("route", {})
+endpoints = cfg.get("endpoints", [])
+has_warp = any(e.get("tag") == "warp-out" for e in endpoints)
+
+def split_list(raw):
+    return [d.strip() for d in (raw or "").split(",") if d.strip()]
+
+if mode == "on":
+    if not has_warp:
+        if not os.environ.get("WARP_PRIVATE_KEY"):
+            sys.exit(1)
+        addrs = [os.environ["WARP_ADDR_V4"] + "/32"]
+        if os.environ.get("WARP_ADDR_V6"):
+            addrs.append(os.environ["WARP_ADDR_V6"] + "/128")
+        peer = {
+            "address": os.environ.get("WARP_ENDPOINT_HOST") or "engage.cloudflareclient.com",
+            "port": int(os.environ.get("WARP_ENDPOINT_PORT") or 2408),
+            "public_key": os.environ["WARP_PEER_PUB"],
+            "allowed_ips": ["0.0.0.0/0", "::/0"],
+            "persistent_keepalive_interval": 25,
+        }
+        reserved = [int(x) for x in os.environ.get("WARP_RESERVED", "").split(",") if x.strip().isdigit()]
+        if reserved:
+            peer["reserved"] = reserved
+        endpoints.append({"type": "wireguard", "tag": "warp-out", "mtu": 1280,
+                          "address": addrs, "private_key": os.environ["WARP_PRIVATE_KEY"],
+                          "peers": [peer]})
+        cfg["endpoints"] = endpoints
+        rules = []
+        direct = split_list(os.environ.get("WARP_DIRECT_SAVED"))
+        if direct:
+            rules.append({"domain_suffix": direct, "outbound": "direct"})
+        domains = split_list(os.environ.get("WARP_DOMAINS_SAVED")) + \
+            [d for d in split_list(os.environ.get("WARP_EXTRA_SAVED"))
+             if d not in split_list(os.environ.get("WARP_DOMAINS_SAVED"))]
+        if domains:
+            rules.append({"domain_suffix": domains, "outbound": "warp-out"})
+        route["rules"] = rules
+    route["final"] = "warp-out"
+else:
+    route["final"] = "direct"
+    if os.environ.get("SAVE_IP_PREV_WARP_VAL") != "1":
+        cfg["endpoints"] = [e for e in endpoints if e.get("tag") != "warp-out"]
+        if not cfg["endpoints"]:
+            del cfg["endpoints"]
+        route.pop("rules", None)
+        route.pop("final", None)
+tmp = path + ".tmp-saveip"
+with open(tmp, "w", encoding="utf-8") as f:
+    json.dump(cfg, f, indent=2, ensure_ascii=False)
+os.chmod(tmp, 0o600)
+os.replace(tmp, path)
+PYEOF
+}
+
+# 重启 sing-box 并确认 active; 无 systemd 时明示需手动重启, 返回 0
+save_ip_restart_singbox() {
+    if has_systemd && systemctl list-unit-files 2>/dev/null | grep -q "^nyx-singbox\\.service"; then
+        systemctl restart nyx-singbox.service >/dev/null 2>&1 || return 1
+        systemctl is-active --quiet nyx-singbox.service || return 1
+    else
+        echo -e "  ${YELLOW}提示：未检测到 systemd 服务, 请手动重启 sing-box 使配置生效。${NC}"
+    fi
+    return 0
+}
+
+cmd_save_ip() {
+    local arg="${1:-}"
+    panel_top "Nyx 出口救援 (save-ip)"
+    panel_row "出口 IP 定位异常（被判为中国大陆）时，一键切换 WARP 全局出站。"
+    panel_row "${DIM}只改出站, 不解决入站被墙; WARP 出口也可能被判中国大陆或被部分服务拒绝, 速度可能下降, 属应急手段, 非保证。${NC}"
+    if [ ! -f "${WORK_DIR}/singbox.json" ]; then
+        echo -e "  ${RED}尚未部署 sing-box 配置, 请先运行 nyx install。${NC}"
+        panel_bottom; return 1
+    fi
+    local enabled
+    enabled=$(nyx_setting_get "SAVE_IP_ENABLED")
+    if [ "$arg" = "--off" ]; then
+        if [ "$enabled" != "1" ]; then
+            panel_row "save-ip 当前未启用, 无需恢复。"
+            panel_bottom; return 0
+        fi
+        cp -f "${WORK_DIR}/singbox.json" "${WORK_DIR}/singbox.json.bak-saveip" 2>/dev/null || true
+        if save_ip_apply_config off && save_ip_restart_singbox; then
+            nyx_setting_set "SAVE_IP_ENABLED" "0"
+            panel_row "${GREEN}已恢复原出站策略${NC}（$( [ "$(nyx_setting_get SAVE_IP_PREV_WARP)" = "1" ] && echo "WARP 域名分流" || echo "全部直连")）。"
+        else
+            cp -f "${WORK_DIR}/singbox.json.bak-saveip" "${WORK_DIR}/singbox.json" 2>/dev/null || true
+            save_ip_restart_singbox || true
+            echo -e "  ${RED}恢复失败, 已回滚到操作前配置。${NC}"
+            panel_bottom; return 1
+        fi
+        panel_bottom; return 0
+    fi
+    if [ -n "$arg" ] && [ "$arg" != "--on" ]; then
+        echo -e "  ${RED}用法: nyx save-ip [--off]${NC}"
+        panel_bottom; return 2
+    fi
+    if [ "$enabled" = "1" ]; then
+        panel_row "save-ip 已启用 (WARP 全局出站); 恢复原策略: nyx save-ip --off"
+        panel_bottom; return 0
+    fi
+    # 1. 诊断当前直连出口 (失败不阻断)
+    local probe loc warp_flag
+    if probe=$(save_ip_probe_direct); then
+        read -r loc warp_flag _ <<EOF
+$probe
+EOF
+        panel_row "当前直连出口定位: ${loc} (warp=${warp_flag:-off})"
+        [ "$loc" = "CN" ] && panel_row "${YELLOW}出口定位为中国大陆, 符合启用条件。${NC}"
+    else
+        panel_row "${YELLOW}出口定位查询失败, 跳过诊断继续 (不阻断)。${NC}"
+    fi
+    # 2. 保存原状态并启用 (注册失败回滚, 不改配置)
+    nyx_setting_set "SAVE_IP_PREV_WARP" "$(nyx_setting_get WARP_UNLOCK_ENABLED)"
+    if ! ensure_warp_account; then
+        echo -e "  ${RED}WARP 账户注册失败, 未做任何更改 (节点不受影响, 可稍后重试)。${NC}"
+        panel_bottom; return 1
+    fi
+    cp -f "${WORK_DIR}/singbox.json" "${WORK_DIR}/singbox.json.bak-saveip" 2>/dev/null || true
+    if ! save_ip_apply_config on || ! save_ip_restart_singbox; then
+        cp -f "${WORK_DIR}/singbox.json.bak-saveip" "${WORK_DIR}/singbox.json" 2>/dev/null || true
+        save_ip_restart_singbox || true
+        echo -e "  ${RED}启用失败, 已回滚到操作前配置。${NC}"
+        panel_bottom; return 1
+    fi
+    nyx_setting_set "SAVE_IP_ENABLED" "1"
+    panel_row "${GREEN}已启用 WARP 全局出站${NC} (直连例外清单仍优先直连)。"
+    # 3. 验证新出口 (失败降级明示, 不回滚已生效配置)
+    if probe=$(save_ip_probe_warp); then
+        read -r loc warp_flag _ <<EOF
+$probe
+EOF
+        panel_row "WARP 出口定位: ${loc} (warp=${warp_flag:-off})"
+        [ "$loc" = "CN" ] && panel_row "${YELLOW}注意: WARP 出口仍被判中国大陆, 解锁效果可能不达预期; 可 nyx save-ip --off 恢复。${NC}"
+    else
+        panel_row "${YELLOW}WARP 出口验证未完成 (探针失败), 配置已生效; 请用客户端实际访问确认。${NC}"
+    fi
+    panel_row "恢复原策略: nyx save-ip --off"
+    panel_bottom
+    return 0
+}
+
 # 解析 WARP 注册响应 JSON (stdin) 为 env 行; 字段不全返回 1
 warp_parse_reg() {
     local input
@@ -3022,6 +3301,9 @@ cmd_status() {
     if [ "$(nyx_setting_get REALITY_OWN_ENABLED)" = "1" ]; then
         echo -e "${DIM}│${NC}  ${CYAN}Reality 伪装:${NC} 自有域名 ($(nyx_setting_get REALITY_OWN_DOMAIN))"
     fi
+    if [ "$(nyx_setting_get SAVE_IP_ENABLED)" = "1" ]; then
+        panel_row "${CYAN}save-ip 出口救援:${NC} 已启用 (WARP 全局出站; nyx save-ip --off 恢复)"
+    fi
     panel_bottom
 }
 
@@ -3406,6 +3688,16 @@ EOF
         fi
     else
         doctor_report info "WARP 解锁未启用"
+    fi
+
+    if [ "$(nyx_setting_get SAVE_IP_ENABLED)" = "1" ]; then
+        if [ "$warp_endpoint" = "1" ]; then
+            doctor_report pass "save-ip 出口救援已启用 (WARP 全局出站; 只改出站, 不保证解锁结果)"
+        else
+            doctor_report warn "save-ip 设置为启用但 WARP 出站端点缺失; 下一步: nyx save-ip --off 后重新启用, 或重新部署"
+        fi
+    else
+        doctor_report info "save-ip 出口救援未启用"
     fi
 
     doctor_reality_own
@@ -4630,21 +4922,32 @@ deploy_all() {
     fi
 
     # WARP 路由解锁: 默认关; 注册失败降级直连, 不中止部署
-    local warp_active=0
+    # save-ip 出口救援启用时强制 WARP 全局出站 (route.final=warp-out)
+    local warp_active=0 warp_global=0 save_ip_on=0
+    [ "$(resolve_save_ip)" = "1" ] && save_ip_on=1
     WARP_PRIVATE_KEY="" WARP_PEER_PUB="" WARP_ENDPOINT_HOST="" WARP_ENDPOINT_PORT=""
     WARP_ADDR_V4="" WARP_ADDR_V6="" WARP_RESERVED=""
-    if [ "$(resolve_warp_unlock)" = "1" ]; then
+    if [ "$(resolve_warp_unlock)" = "1" ] || [ $save_ip_on -eq 1 ]; then
         if [ $need_singbox -eq 0 ]; then
-            echo -e "  ${YELLOW}提示：未选择 sing-box 协议, WARP 路由解锁无出站可挂, 已跳过。${NC}"
+            echo -e "  ${YELLOW}提示：未选择 sing-box 协议, WARP 无出站可挂, 已跳过。${NC}"
+            [ $save_ip_on -eq 1 ] && nyx_setting_set "SAVE_IP_ENABLED" "0"
         elif ensure_warp_account; then
             warp_active=1
-            nyx_setting_set "WARP_UNLOCK_ENABLED" "1"
+            [ "$(resolve_warp_unlock)" = "1" ] && nyx_setting_set "WARP_UNLOCK_ENABLED" "1" \
+                || nyx_setting_set "WARP_UNLOCK_ENABLED" "0"
+            if [ $save_ip_on -eq 1 ]; then
+                warp_global=1
+                nyx_setting_set "SAVE_IP_ENABLED" "1"
+                echo -e "  ${CYAN}save-ip 出口救援已启用: WARP 全局出站 (nyx save-ip --off 恢复)。${NC}"
+            fi
         else
             echo -e "  ${YELLOW}警告：WARP 账户注册失败, 已降级为全部直连 (节点不受影响, 可稍后重跑部署重试)。${NC}"
             nyx_setting_set "WARP_UNLOCK_ENABLED" "0"
+            [ $save_ip_on -eq 1 ] && nyx_setting_set "SAVE_IP_ENABLED" "0"
         fi
     else
         nyx_setting_set "WARP_UNLOCK_ENABLED" "0"
+        nyx_setting_set "SAVE_IP_ENABLED" "0"
     fi
     # WARP 分流清单: 基础 (内置或 WARP_UNLOCK_DOMAINS 整表覆盖) + 追加 - 直连例外(路由优先)
     local warp_base_domains warp_extra_domains warp_direct_domains warp_domains item
@@ -4673,7 +4976,7 @@ deploy_all() {
         export REALITY_DEST_HOST REALITY_DEST_PORT
         export pass_anytls pass_hy2 pass_tuic pass_ss ss_method anytls_padding_json WORK_DIR OUTBOUND_STRATEGY
         export hy2_obfs_active pass_hy2_obfs
-        export warp_active warp_domains warp_direct_domains WARP_PRIVATE_KEY WARP_PEER_PUB WARP_ENDPOINT_HOST
+        export warp_active warp_global warp_domains warp_direct_domains WARP_PRIVATE_KEY WARP_PEER_PUB WARP_ENDPOINT_HOST
         export WARP_ENDPOINT_PORT WARP_ADDR_V4 WARP_ADDR_V6 WARP_RESERVED
 
         python3 - <<'PYEOF'
@@ -4911,7 +5214,7 @@ cfg = {
 if endpoints:
     cfg["endpoints"] = endpoints
     cfg["route"]["rules"] = route_rules
-    cfg["route"]["final"] = "direct"
+    cfg["route"]["final"] = "warp-out" if flag("warp_global") else "direct"
 
 with open(f"{work_dir}/singbox.json", "w", encoding="utf-8") as f:
     json.dump(cfg, f, indent=2, ensure_ascii=False)
@@ -5762,13 +6065,15 @@ EOF
     if [ "$(nyx_setting_get WARP_UNLOCK_ENABLED)" = "1" ]; then
         warp_line="    WARP: $(warp_domain_desc)"
     fi
-    panel_top "VPS 与运行状态 ${DIM}──────────────────────────────────────────────────────"
-    echo -e "${DIM}│${NC}  系统: $(vps_os_pretty) · 内核 $(uname -r 2>/dev/null || echo 未知) · $(uname -m 2>/dev/null || echo 未知) · $(vps_virt) · 拥塞控制: ${cc_now:-未知}"
-    echo -e "${DIM}│${NC}  资源: CPU $(preflight_cpu_cores)核 · 内存 ${mem_used}/${mem_total}MB · 磁盘可用 $((disk_mb / 1024))GB · 运行 $(vps_uptime_label)"
-    echo -e "${DIM}│${NC}  网络: IPv4 $(mask_ipv4 "$(local_ipv4)") · IPv6 $(mask_ipv6 "$(local_ipv6)") · 出站 ${cur_ob} · 时间$(time_sync_label)"
-    echo -e "${DIM}│${NC}  核心: sing-box ${sb_ver} (锁定 ${PIN_SINGBOX_VER}) · cloudflared ${cf_ver} (锁定 ${PIN_CLOUDFLARED_VER})"
-    echo -e "${DIM}│${NC}  服务: ${sb_st}    隧道: ${argo_st}    订阅: ${sub_st}${warp_line}"
-    echo -e "${DIM}│${NC}  SNI : ${CYAN}${cur_sni}${NC}    端口: ${DIM}${ports_brief}${NC}"
+    local saveip_line=""
+    [ "$(nyx_setting_get SAVE_IP_ENABLED)" = "1" ] && saveip_line="    出口: ${YELLOW}▲ save-ip 全局 WARP${NC}"
+    panel_top "VPS 与运行状态"
+    panel_row "${BRAND}系统${NC}  $(vps_os_pretty) · 内核 $(uname -r 2>/dev/null || echo 未知) · $(uname -m 2>/dev/null || echo 未知) · $(vps_virt) · 拥塞控制 ${cc_now:-未知}"
+    panel_row "${BRAND}资源${NC}  CPU $(preflight_cpu_cores)核 · 内存 ${mem_used}/${mem_total}MB · 磁盘可用 $((disk_mb / 1024))GB · 运行 $(vps_uptime_label)"
+    panel_row "${BRAND}网络${NC}  IPv4 $(mask_ipv4 "$(local_ipv4)") · IPv6 $(mask_ipv6 "$(local_ipv6)") · 出站 ${cur_ob} · 时间$(time_sync_label)"
+    panel_row "${BRAND}核心${NC}  sing-box ${sb_ver} (锁定 ${PIN_SINGBOX_VER}) · cloudflared ${cf_ver} (锁定 ${PIN_CLOUDFLARED_VER})"
+    panel_row "${BRAND}服务${NC}  ${sb_st}    隧道 ${argo_st}    订阅 ${sub_st}${warp_line}${saveip_line}"
+    panel_row "${BRAND}伪装${NC}  SNI ${CYAN}${cur_sni}${NC}    端口 ${DIM}${ports_brief}${NC}"
     panel_bottom 72
 }
 
@@ -5778,24 +6083,48 @@ show_management_menu() {
         print_banner
         print_status_card
         echo ""
-        echo -e "  ${BRAND}[ 核心运维 ]${NC}"
-        echo -e "   ${YELLOW}1.${NC} 查看节点链接与订阅地址        ${YELLOW}2.${NC} ${GREEN}终端扫码导入单节点 (免HTTP)${NC}"
-        echo -e "   ${YELLOW}3.${NC} 服务状态与防火墙端口明细      ${YELLOW}4.${NC} 临时开启订阅 (15分钟关闭)"
-        echo -e "   ${YELLOW}5.${NC} 立即关闭订阅并封堵端口        ${YELLOW}6.${NC} 重启所有代理服务"
-        echo ""
-        echo -e "  ${BRAND}[ 协议与网络 ]${NC}"
-        echo -e "   ${YELLOW}7.${NC} ${CYAN}伪装域名 (SNI) 优选与热更换${NC}   ${YELLOW}8.${NC} 切换出站优先级 (v4/v6)"
-        echo -e "   ${YELLOW}9.${NC} 重新选择协议与配置 (保留凭证)"
-        echo ""
-        echo -e "  ${BRAND}[ 系统维护 ]${NC}"
-        echo -e "  ${YELLOW}10.${NC} 更新核心 (Sing-box / Argo)   ${YELLOW}11.${NC} 检查版本与在线自更新 Nyx"
-        echo -e "  ${YELLOW}13.${NC} 备份配置 (nyx backup)        ${YELLOW}14.${NC} 从备份恢复配置 (nyx restore)"
-        echo -e "  ${YELLOW}15.${NC} 只读诊断 (nyx doctor)"
-        echo -e "  ${RED}12.${NC} 彻底卸载并回滚规则（含清理报告）        ${DIM}0. 退出面板${NC}"
+        if [ "$(term_width)" -ge 80 ]; then
+            echo -e "  ${BRAND}◆ 核心运维${NC}"
+            echo -e "   ${YELLOW} 1.${NC} 查看节点链接与订阅地址        ${YELLOW} 2.${NC} ${GREEN}终端扫码导入单节点 (免HTTP)${NC}"
+            echo -e "   ${YELLOW} 3.${NC} 服务状态与防火墙端口明细      ${YELLOW} 4.${NC} 临时开启订阅 (15分钟关闭)"
+            echo -e "   ${YELLOW} 5.${NC} 立即关闭订阅并封堵端口        ${YELLOW} 6.${NC} 重启所有代理服务"
+            echo ""
+            echo -e "  ${BRAND}◆ 协议与网络${NC}"
+            echo -e "   ${YELLOW} 7.${NC} ${CYAN}伪装域名 (SNI) 优选与热更换${NC}   ${YELLOW} 8.${NC} 切换出站优先级 (v4/v6)"
+            echo -e "   ${YELLOW} 9.${NC} 重新选择协议与配置 (保留凭证)  ${YELLOW}16.${NC} 出口救援 (nyx save-ip)"
+            echo ""
+            echo -e "  ${BRAND}◆ 系统维护${NC}"
+            echo -e "  ${YELLOW}10.${NC} 更新核心 (Sing-box / Argo)   ${YELLOW}11.${NC} 检查版本与在线自更新 Nyx"
+            echo -e "  ${YELLOW}13.${NC} 备份配置 (nyx backup)        ${YELLOW}14.${NC} 从备份恢复配置 (nyx restore)"
+            echo -e "  ${YELLOW}15.${NC} 只读诊断 (nyx doctor)"
+            echo -e "  ${RED}12.${NC} 彻底卸载并回滚规则（含清理报告）        ${DIM}0. 退出面板${NC}"
+        else
+            # 窄终端单列, 避免双列折行乱版
+            echo -e "  ${BRAND}◆ 核心运维${NC}"
+            echo -e "   ${YELLOW} 1.${NC} 查看节点链接与订阅地址"
+            echo -e "   ${YELLOW} 2.${NC} ${GREEN}终端扫码导入单节点 (免HTTP)${NC}"
+            echo -e "   ${YELLOW} 3.${NC} 服务状态与防火墙端口明细"
+            echo -e "   ${YELLOW} 4.${NC} 临时开启订阅 (15分钟关闭)"
+            echo -e "   ${YELLOW} 5.${NC} 立即关闭订阅并封堵端口"
+            echo -e "   ${YELLOW} 6.${NC} 重启所有代理服务"
+            echo -e "  ${BRAND}◆ 协议与网络${NC}"
+            echo -e "   ${YELLOW} 7.${NC} ${CYAN}伪装域名 (SNI) 优选与热更换${NC}"
+            echo -e "   ${YELLOW} 8.${NC} 切换出站优先级 (v4/v6)"
+            echo -e "   ${YELLOW} 9.${NC} 重新选择协议与配置 (保留凭证)"
+            echo -e "  ${YELLOW}16.${NC} 出口救援 (nyx save-ip)"
+            echo -e "  ${BRAND}◆ 系统维护${NC}"
+            echo -e "  ${YELLOW}10.${NC} 更新核心 (Sing-box / Argo)"
+            echo -e "  ${YELLOW}11.${NC} 检查版本与在线自更新 Nyx"
+            echo -e "  ${YELLOW}13.${NC} 备份配置 (nyx backup)"
+            echo -e "  ${YELLOW}14.${NC} 从备份恢复配置 (nyx restore)"
+            echo -e "  ${YELLOW}15.${NC} 只读诊断 (nyx doctor)"
+            echo -e "  ${RED}12.${NC} 彻底卸载并回滚规则（含清理报告）"
+            echo -e "   ${DIM}0. 退出面板${NC}"
+        fi
         print_divider
 
         local opt=""
-        prompt_read "  请选择操作 [0-15]: " opt
+        prompt_read "  请选择操作 [0-16]: " opt
         echo ""
         case "$opt" in
             1) [ -f "${WORK_DIR}/info.txt" ] && cat "${WORK_DIR}/info.txt" || echo -e "${RED}暂无部署信息${NC}" ;;
@@ -5822,6 +6151,15 @@ show_management_menu() {
                 [ -n "$restore_path" ] && cmd_restore "$restore_path"
                 ;;
             15) cmd_doctor ;;
+            16)
+                if [ "$(nyx_setting_get SAVE_IP_ENABLED)" = "1" ]; then
+                    local saveip_off=""
+                    prompt_read "save-ip 已启用, 是否恢复原出站策略? [y/N]: " saveip_off
+                    [[ "${saveip_off:-N}" =~ ^[Yy]$ ]] && cmd_save_ip --off || cmd_save_ip
+                else
+                    cmd_save_ip
+                fi
+                ;;
             12)
                 local confirm=""
                 prompt_read "确认彻底卸载并清理所有配置与防火墙规则? [y/N]: " confirm
@@ -5884,12 +6222,13 @@ else
         update)      cmd_update_core ;;
         self-update) cmd_self_update ;;
         outbound)    cmd_switch_outbound ;;
+        save-ip)     shift; cmd_save_ip "$@" ;;
         backup)      cmd_backup "${2:-}" ;;
         restore)     shift; cmd_restore "$@" ;;
         uninstall)   cmd_uninstall ;;
         *)
             echo -e "Nyx v${NYX_VERSION} 用法:"
-            echo -e "  nyx {menu|install|qr|sni|info|status|doctor [--sni]|sub-on [分钟]|sub-off|restart|update|self-update|outbound|backup [路径]|restore [--check] <文件>|version|uninstall}"
+            echo -e "  nyx {menu|install|qr|sni|info|status|doctor [--sni]|sub-on [分钟]|sub-off|restart|update|self-update|outbound|backup [路径]|restore [--check] <文件>|save-ip [--off]|version|uninstall}"
             exit 1
             ;;
     esac
