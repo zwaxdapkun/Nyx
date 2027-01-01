@@ -90,7 +90,8 @@ status_icon() {
 # ------------------------------------------------------------------------------
 AUTO_MODE="${AUTO_MODE:-0}"
 VPS_MODE="${VPS_MODE:-}"
-NAT_SUB_PORT="${NAT_SUB_PORT:-}"
+NAT_SUB_PORT="${NAT_SUB_PORT:-}"          # NAT 模式订阅端口 (与 SUB_PORT 同义, 双设须一致)
+SUB_PORT_INPUT="${SUB_PORT:-}"             # 指定订阅端口 (空=随机分配/沿用已保存, 与 SUB_HTTPS 正交)
 PROTOCOLS="${PROTOCOLS:-}"
 CERT_MODE="${CERT_MODE:-}"                 # self | acme
 ACME_DOMAIN="${ACME_DOMAIN:-}"
@@ -1938,6 +1939,46 @@ alloc_port() {
     echo "$fallback_p"
 }
 
+# 指定订阅端口解析: SUB_PORT 与 SUB_HTTPS 正交, 可组合 HTTPS + 指定端口。
+# NAT 模式 NAT_SUB_PORT 与 SUB_PORT 同义: 双设不一致明确报错, 不自动避让。
+# 指定端口与已分配协议端口 (含 Reality 443) 或本机监听冲突时明确报错中止,
+# 不静默换端口; 未设时走原随机分配/沿用已保存路径, 行为不变。
+# 成功输出端口号; 失败输出原因到 stderr 并返回 1。
+resolve_sub_port() {
+    local want="${SUB_PORT_INPUT:-}" nat="${NAT_SUB_PORT:-}"
+    if [ -n "$want" ] && [ -n "$nat" ] && [ "$want" != "$nat" ]; then
+        echo "SUB_PORT=${want} 与 NAT_SUB_PORT=${nat} 不一致: 两者同义, 请只设其一或设为相同值" >&2
+        return 1
+    fi
+    [ -z "$want" ] && want="$nat"
+    # 非 NAT 模式下 NAT_SUB_PORT 单独设置不生效 (保持原行为), 只认 SUB_PORT
+    if [ "${VPS_MODE:-}" != "2" ] && [ -z "${SUB_PORT_INPUT:-}" ]; then
+        want=""
+    fi
+    if [ -z "$want" ]; then
+        alloc_port "SUB_PORT" 25000 55000
+        return 0
+    fi
+    if ! [[ "$want" =~ ^[0-9]+$ ]] || [ "$want" -lt 1 ] || [ "$want" -gt 65535 ]; then
+        echo "SUB_PORT=${want} 不合法: 须为 1-65535 的整数" >&2
+        return 1
+    fi
+    if [[ " ${USED_PORTS_IN_RUN} " == *" ${want} "* ]]; then
+        echo "SUB_PORT=${want} 与已分配的协议端口冲突 (如 Reality 443): 请换一个端口, 或关闭 PREFER_443 后重试" >&2
+        return 1
+    fi
+    # 本机已有其他服务监听该端口时报错; 旧订阅服务占用自身已保存端口不算冲突
+    local saved=""
+    [ -f "${CONF_DIR}/ports.env" ] && saved=$(grep "^SUB_PORT=" "${CONF_DIR}/ports.env" 2>/dev/null | tail -n 1 | cut -d= -f2)
+    if [ "$want" != "$saved" ] && is_port_in_use "$want"; then
+        echo "SUB_PORT=${want} 已被本机其他服务监听: 请换一个端口后重试" >&2
+        return 1
+    fi
+    USED_PORTS_IN_RUN="${USED_PORTS_IN_RUN} ${want}"
+    save_port_env "SUB_PORT" "$want"
+    echo "$want"
+}
+
 load_or_gen_cred() {
     local key="$1"
     local gen_cmd="$2"
@@ -2165,7 +2206,7 @@ warp_pick_endpoint() {
     done
     [ -n "$best_ip" ] || return 1
     if [ -z "$base" ] || awk -v a="$best_ms" -v b="$base" 'BEGIN{exit !(a+20<b)}'; then
-        echo "$best_ip $best_ms ${base:-timeout}"; return 0
+        echo "$best_ip $best_ms ${base:-超时}"; return 0
     fi
     return 1
 }
@@ -2578,7 +2619,11 @@ EOF
 $pick
 EOF
         SAVE_IP_ENDPOINT_IP="$pick_ip"
-        panel_row "WARP endpoint 优选: ${pick_ip} (${pick_ms}ms, 主机名落点 ${base_ms}ms)"
+        if [ "$base_ms" = "超时" ]; then
+            panel_row "WARP endpoint 优选: ${pick_ip} (${pick_ms}ms, 主机名落点超时)"
+        else
+            panel_row "WARP endpoint 优选: ${pick_ip} (${pick_ms}ms, 主机名落点 ${base_ms}ms)"
+        fi
     fi
     cp -f "${WORK_DIR}/singbox.json" "${WORK_DIR}/singbox.json.bak-saveip" 2>/dev/null || true
     SAVE_IP_LAST_ERROR=""
@@ -3843,7 +3888,7 @@ EOF
     if [ -z "$units" ]; then
         [ $deployed -eq 1 ] && doctor_report warn "未推导出应运行服务; 下一步: 对照 nyx status 与部署方案"
     elif ! doctor_has_systemd; then
-        doctor_report warn "当前环境无 systemd, 跳过服务状态检查; 应运行: ${units}"
+        doctor_report warn "当前环境无 systemd, 跳过服务状态检查; 应运行: ${units}; 下一步: 用进程列表人工确认服务在运行"
     else
         for unit in $units; do
             state=$(doctor_unit_state "$unit")
@@ -3859,7 +3904,7 @@ EOF
     local snapshot="" entry port proto missing=""
     snapshot=$(doctor_listen_snapshot)
     if [ -z "$snapshot" ]; then
-        doctor_report warn "无法读取本机监听快照 (缺少 ss 或权限不足), 跳过端口监听检查"
+        doctor_report warn "无法读取本机监听快照 (缺少 ss 或权限不足), 跳过端口监听检查; 下一步: 安装 iproute2 或以 root 运行后复检"
     else
         local old_ifs="$IFS"; IFS=','
         for entry in $expected_listen; do
@@ -3896,7 +3941,7 @@ EOF
                 case " ${missing} " in *" ${port}/${proto} "*) continue ;; esac
                 doctor_port_listening "$snapshot" "$port" "$proto" || stale="${stale} ${port}/${proto}"
             done < "${CONF_DIR}/opened_ports.list"
-            [ -n "$stale" ] && doctor_report warn "端口台账中有未监听记录:${stale}; 可能是订阅/证书临时端口或旧部署残留, 不单独判故障"
+            [ -n "$stale" ] && doctor_report warn "端口台账中有未监听记录:${stale}; 可能是订阅/证书临时端口或旧部署残留, 不单独判故障; 下一步: 节点正常可忽略, 异常时重新部署刷新台账"
         fi
     fi
 
@@ -3916,7 +3961,7 @@ EOF
                 doctor_report pass "Hy2 端口跳跃区间有效 (UDP ${hop_start}-${hop_end} -> ${hop_target})"
                 if doctor_has_systemd; then
                     state=$(doctor_unit_state nyx-hy2-hop)
-                    [ "$state" = "active" ] || doctor_report warn "Hy2 跳跃规则服务状态为 ${state}; 重启后区间转发可能不恢复"
+                    [ "$state" = "active" ] || doctor_report warn "Hy2 跳跃规则服务状态为 ${state}; 重启后区间转发可能不恢复; 下一步: systemctl status nyx-hy2-hop 查看原因, 或重新部署"
                 fi
             else
                 doctor_report fail "Hy2 端口跳跃配置不一致 (区间 ${hop_start}-${hop_end} -> ${hop_target}, Hy2 端口 ${hy2_port:-未知}); 下一步: 重新部署 Hy2 跳跃"
@@ -4021,7 +4066,7 @@ PYEOF
     for domain in example.com www.microsoft.com; do
         for family in A AAAA; do
             if [ "$(doctor_elapsed)" -ge 10 ]; then
-                doctor_report warn "DNS 体检接近时限, 跳过剩余解析测试"
+                doctor_report warn "DNS 体检接近时限, 跳过剩余解析测试; 下一步: 稍后重跑 nyx doctor, 持续超时查机房 DNS"
                 break 2
             fi
             probe=$(doctor_dns_probe "$domain" "$family")
@@ -4037,7 +4082,7 @@ EOF
             elif [ "$family" = "A" ] && case "$family_label" in *纯\ IPv6*) true ;; *) false ;; esac; then
                 doctor_report info "DNS A ${domain}: 无结果 (本机纯 IPv6, 属预期)"
             else
-                doctor_report warn "DNS ${family} ${domain}: 解析失败或超时 (${p_ms:-未知}ms)"
+                doctor_report warn "DNS ${family} ${domain}: 解析失败或超时 (${p_ms:-未知}ms); 下一步: 换时段复测, 持续失败检查系统解析器与机房 DNS"
             fi
         done
     done
@@ -4045,7 +4090,7 @@ EOF
         doctor_report fail "系统 DNS 全部解析失败; 下一步: 检查 ${resolv_file}、systemd-resolved 与机房 DNS"
     elif { [ $dns_a_ok -eq 0 ] && case "$family_label" in *纯\ IPv6*) false ;; *) true ;; esac; } \
         || { [ $dns_aaaa_ok -eq 0 ] && case "$family_label" in *仅\ IPv4*) false ;; *) true ;; esac; }; then
-        doctor_report warn "DNS 某一地址族无成功结果; 可能是本机地址族限制, 结合下方地址族判断"
+        doctor_report warn "DNS 某一地址族无成功结果; 可能是本机地址族限制, 结合下方地址族判断; 下一步: 单栈机器可忽略, 双栈持续失败查解析器"
     fi
 
     if [ -n "$sni" ] && [ "$(doctor_elapsed)" -lt 11 ]; then
@@ -4067,7 +4112,7 @@ EOF
 $probe
 EOF
         if [ "$p_status" = "ok" ]; then
-            doctor_report warn "不存在子域名也返回解析结果, 可能存在通配解析或 NXDOMAIN 改写; 仅作提示"
+            doctor_report warn "不存在子域名也返回解析结果, 可能存在通配解析或 NXDOMAIN 改写; 仅作提示; 下一步: 节点正常可忽略, 异常时考虑更换解析器"
         else
             doctor_report pass "NXDOMAIN 行为未见异常"
         fi
@@ -4075,7 +4120,7 @@ EOF
 
     if [ $want_sni -eq 1 ]; then
         if [ -z "$sni" ]; then
-            doctor_report warn "未配置 Reality SNI, 跳过 TLS 复检"
+            doctor_report warn "未配置 Reality SNI, 跳过 TLS 复检; 下一步: 若已部署 Reality, 重新部署或用 nyx sni 设置伪装域名"
         else
             probe=$(doctor_sni_probe "$sni")
             p_status="${probe%% *}"
@@ -4125,9 +4170,9 @@ EOF
         fi
     done
     if [ $mem_avail_mb -gt 0 ] && [ $mem_avail_mb -lt 64 ]; then
-        doctor_report warn "可用内存偏低: ${mem_avail_mb}MB; 磁盘可用 ${disk_mb}MB; 负载 ${load1}"
+        doctor_report warn "可用内存偏低: ${mem_avail_mb}MB; 磁盘可用 ${disk_mb}MB; 负载 ${load1}; 下一步: 关闭非必要服务或减少协议组合, 小内存优先方案 A"
     elif [ $disk_mb -gt 0 ] && [ $disk_mb -lt 500 ]; then
-        doctor_report warn "磁盘可用偏低: ${disk_mb}MB; 可用内存 ${mem_avail_mb}MB; 负载 ${load1}"
+        doctor_report warn "磁盘可用偏低: ${disk_mb}MB; 可用内存 ${mem_avail_mb}MB; 负载 ${load1}; 下一步: 清理日志与旧备份, 保留至少 500MB 可用"
     else
         doctor_report pass "资源: 可用内存 ${mem_avail_mb}MB, 磁盘可用 ${disk_mb}MB, 负载 ${load1}"
     fi
@@ -5171,11 +5216,9 @@ deploy_all() {
     fi
 
     local sub_port
-    if [ "$VPS_MODE" = "2" ] && [ -n "$NAT_SUB_PORT" ]; then
-        sub_port="$NAT_SUB_PORT"
-        save_port_env "SUB_PORT" "$sub_port"
-    else
-        sub_port=$(alloc_port "SUB_PORT" 25000 55000)
+    if ! sub_port=$(resolve_sub_port); then
+        echo -e "\n${RED}订阅端口指定有误, 已中止部署 (未改动现有节点配置)。请按上方原因调整 SUB_PORT 后重试。${NC}"
+        exit 1
     fi
 
     # WARP 路由解锁: 默认关; 注册失败降级直连, 不中止部署
@@ -6118,6 +6161,9 @@ EOF2
   - 开机自启 : $(has_systemd && echo "已注册 Systemd 服务 (VPS重启自动恢复)" || echo "后台守护模式")
   - 订阅策略 : ${sub_mode_desc}
 
+[客户端提示 (有限测试, 非兼容保证)]
+  iOS 可优先尝试 Shadowrocket 或 Karing; Android 可优先尝试 Karing (FlClash 备选); PC 可优先尝试 Clash Verge Rev。
+
 [通用 URI 单节点链接 (推荐直接复制或运行 nyx qr 终端扫码，免明文HTTP传输)]
 $(cat "${WORK_DIR}/nodes.txt")
 
@@ -6336,6 +6382,7 @@ EOF
     panel_row "${BRAND}核心${NC}  sing-box ${sb_ver} (锁定 ${PIN_SINGBOX_VER}) · cloudflared ${cf_ver} (锁定 ${PIN_CLOUDFLARED_VER})"
     panel_row "${BRAND}服务${NC}  ${sb_st}    隧道 ${argo_st}    订阅 ${sub_st}${warp_line}${saveip_line}"
     panel_row "${BRAND}伪装${NC}  SNI ${CYAN}${cur_sni}${NC}    端口 ${DIM}${ports_brief}${NC}"
+    panel_row "${DIM}客户端提示 (有限测试): iOS Shadowrocket/Karing · Android Karing · PC Clash Verge Rev${NC}"
     panel_bottom 72
 }
 
