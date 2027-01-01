@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # v1.1.0 瘦身第一批回归: 防火墙共用函数 / 面板边框 / WARP 计数描述 (行为不变)
 set -u
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." || exit 1
 PASS=0; FAIL=0
 ok()  { PASS=$((PASS+1)); echo "  ok - $1"; }
 bad() { FAIL=$((FAIL+1)); echo "  FAIL - $1"; }
