@@ -1979,6 +1979,64 @@ resolve_sub_port() {
     echo "$want"
 }
 
+
+# 指定订阅端口部署前校验: 在停旧服务/改配置之前完成, 冲突明确报错中止,
+# 不改动现有节点。查计划分配 (PREFER_443 的 443、KEEP_CREDS 沿用的已保存
+# 协议端口), 不只查当前监听 (旧服务停掉后监听检查会漏)。未指定端口直接通过。
+# 失败输出原因到 stderr 并返回 1; 后段 resolve_sub_port 仍作兜底复检。
+validate_sub_port_early() {
+    local want="${SUB_PORT_INPUT:-}" nat="${NAT_SUB_PORT:-}"
+    if [ -n "$want" ] && [ -n "$nat" ] && [ "$want" != "$nat" ]; then
+        echo "SUB_PORT=${want} 与 NAT_SUB_PORT=${nat} 不一致: 两者同义, 请只设其一或设为相同值" >&2
+        return 1
+    fi
+    [ -z "$want" ] && want="$nat"
+    if [ "${VPS_MODE:-}" != "2" ] && [ -z "${SUB_PORT_INPUT:-}" ]; then
+        want=""
+    fi
+    [ -z "$want" ] && return 0
+    if ! [[ "$want" =~ ^[0-9]+$ ]] || [ "$want" -lt 1 ] || [ "$want" -gt 65535 ]; then
+        echo "SUB_PORT=${want} 不合法: 须为 1-65535 的整数" >&2
+        return 1
+    fi
+    # 计划分配冲突: PREFER_443 时 443 将分配给主力直连协议
+    if [ "$want" = "443" ] && [ "${PREFER_443:-0}" = "1" ] \
+        && [ $(( ${P_REALITY_VISION:-0} + ${P_ANYTLS:-0} + ${P_REALITY_GRPC:-0} )) -gt 0 ]; then
+        echo "SUB_PORT=443 与已分配的协议端口冲突 (如 Reality 443): 请换一个端口, 或关闭 PREFER_443 后重试" >&2
+        return 1
+    fi
+    # 计划分配冲突: KEEP_CREDS 沿用的已保存协议端口 (所选协议)
+    local env_file="${CONF_DIR}/ports.env" key saved
+    if [ "${KEEP_CREDS:-1}" = "1" ] && [ -f "$env_file" ]; then
+        local keys=""
+        [ "${P_ARGO:-0}" = "1" ] && keys="$keys ARGO_ENTRY ARGO_VL ARGO_VM ARGO_TR"
+        [ "${P_REALITY_VISION:-0}" = "1" ] && keys="$keys REALITY_VISION"
+        [ "${P_ANYTLS:-0}" = "1" ] && keys="$keys ANYTLS"
+        [ "${P_REALITY_GRPC:-0}" = "1" ] && keys="$keys REALITY_GRPC"
+        [ "${P_HY2:-0}" = "1" ] && keys="$keys HYSTERIA2"
+        [ "${P_TUIC:-0}" = "1" ] && keys="$keys TUIC"
+        [ "${P_SS:-0}" = "1" ] && keys="$keys SHADOWSOCKS"
+        [ "${P_SNELL:-0}" = "1" ] && keys="$keys SNELL"
+        [ "${P_MIERU:-0}" = "1" ] && keys="$keys MIERU"
+        [ "${P_SUDOKU:-0}" = "1" ] && keys="$keys SUDOKU"
+        for key in $keys; do
+            saved=$(grep "^${key}=" "$env_file" 2>/dev/null | tail -n 1 | cut -d= -f2 | tr -d ' \r\n')
+            if [ "$want" = "$saved" ]; then
+                echo "SUB_PORT=${want} 与已分配的协议端口冲突 (${key} 沿用已保存端口): 请换一个端口后重试" >&2
+                return 1
+            fi
+        done
+    fi
+    # 本机其他服务监听: 自身已保存端口 (旧订阅/旧协议, 部署时会停) 不算冲突
+    local own=""
+    [ -f "$env_file" ] && own=$(cut -d= -f2 "$env_file" 2>/dev/null | tr -d '\r' | tr '\n' ' ')
+    if [[ " ${own} " != *" ${want} "* ]] && is_port_in_use "$want"; then
+        echo "SUB_PORT=${want} 已被本机其他服务监听: 请换一个端口后重试" >&2
+        return 1
+    fi
+    return 0
+}
+
 load_or_gen_cred() {
     local key="$1"
     local gen_cmd="$2"
@@ -4938,6 +4996,12 @@ deploy_all() {
     [ -f "${CONF_DIR}/creds.env" ] && had_existing_creds=1
     interactive_wizard
 
+    # SUB_PORT 互斥校验先行: 冲突在停旧服务/改配置之前报错中止, 现有节点不受影响
+    if ! validate_sub_port_early; then
+        echo -e "\n${RED}订阅端口指定有误, 已中止部署 (未改动现有节点配置)。请按上方原因调整 SUB_PORT 后重试。${NC}"
+        return 1
+    fi
+
     clear
     print_banner
     echo -e "  ${GREEN}${BOLD}正在按需部署所选协议模块...${NC}\n"
@@ -5215,6 +5279,7 @@ deploy_all() {
         fi
     fi
 
+    USED_PORTS_IN_RUN=" ${p_argo_entry} ${p_argo_vl} ${p_argo_vm} ${p_argo_tr} ${p_rel_v} ${p_rel_g} ${p_hy2} ${p_tuic} ${p_anytls} ${p_ss} ${p_snell} ${p_mieru} ${p_sudoku} ${REALITY_OWN_SITE_PORT:-}"
     local sub_port
     if ! sub_port=$(resolve_sub_port); then
         echo -e "\n${RED}订阅端口指定有误, 已中止部署 (未改动现有节点配置)。请按上方原因调整 SUB_PORT 后重试。${NC}"
