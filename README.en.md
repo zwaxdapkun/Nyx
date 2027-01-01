@@ -19,7 +19,7 @@
 
 **A modular proxy deployment and operations suite for ordinary Linux VPS instances: no domain required, a single sing-box core, per-host randomized defaults, and subscriptions that keep older clients working.**
 
-[![Version](https://img.shields.io/badge/Version-v1.0.8-7c3aed?style=flat-square)](https://github.com/zwaxdapkun/Nyx/releases)
+[![Version](https://img.shields.io/badge/Version-v1.1.0-7c3aed?style=flat-square)](https://github.com/zwaxdapkun/Nyx/releases)
 [![Core](https://img.shields.io/badge/Core-Sing--box%201.12%2B%20%7C%20Argo-0ea5e9?style=flat-square)](https://github.com/SagerNet/sing-box)
 [![Platform](https://img.shields.io/badge/OS-Debian%20%7C%20Ubuntu%20%7C%20CentOS%20%7C%20Alpine-10b981?style=flat-square)](#requirements)
 [![Arch](https://img.shields.io/badge/Arch-amd64%20%7C%20arm64%20%7C%20armv7%20%7C%20386-f59e0b?style=flat-square)](#requirements)
@@ -61,7 +61,7 @@ Nyx is built for regular VPS instances, small NAT hosts, and high-latency links 
 - **Two subscription flavors, plus terminal QR codes.** Nyx writes both `clash.yaml` (full modern profile) and `clash-legacy.yaml` (AnyTLS, Mieru, Sudoku, and ECH stripped out, so older Android Clash Meta builds import it instead of rejecting the whole file). `nyx qr` renders a per-node QR code in the terminal using pure Python, so you can import a node by scanning instead of exposing a plain-HTTP subscription URL.
 - **Install only what you select, remove only what was installed.** Unselected protocols download no binaries, open no ports, and start no processes. Everything runs under `systemd` with restart-on-failure, and uninstall rolls back firewall and port-hopping rules against an install ledger, verifying each rule and printing a three-part report: removed, kept (with reasons), and failed.
 
-Optional extras, both off by default: [WARP routing](#warp-routing-unlock), [IP-certificate HTTPS subscriptions](#ip-certificate-https-subscriptions), and [backup/restore](#backup-and-restore).
+Optional extras, off by default: [Reality own-domain camouflage](#reality-own-domain-camouflage), [WARP routing](#warp-routing-unlock), [egress rescue (`nyx save-ip`)](#egress-rescue-nyx-save-ip), [IP-certificate HTTPS subscriptions](#ip-certificate-https-subscriptions), and [backup/restore](#backup-and-restore).
 
 ---
 
@@ -203,6 +203,7 @@ nyx sub-off        # Disable the subscription service now and withdraw its firew
 nyx restart        # Restart all enabled Nyx services
 nyx update         # Update core components to Nyx's pinned, verified versions (rollback on failure)
 nyx self-update    # Update Nyx itself from GitHub Releases (SHA256SUMS verified, no downgrades)
+nyx save-ip        # Switch to WARP global egress when egress IP location is wrong (--off restores)
 nyx outbound       # Switch outbound IP preference (IPv4 first / IPv6 first / IPv4 only, with rollback)
 nyx version        # Show Nyx script, config, and core component versions
 nyx install        # Re-run protocol selection (keeps existing ports and credentials by default)
@@ -238,6 +239,7 @@ nyx uninstall      # Uninstall with ledger-based rollback and a three-part clean
 | `WARP_EXTRA_DOMAINS` | `example.com,foo.bar` | empty (keeps saved) | Extra domain suffixes routed via WARP on top of the base list; `none` clears; persisted |
 | `WARP_DIRECT_DOMAINS` | `example.com` | empty (keeps saved) | Direct-egress exceptions, highest priority; `none` clears; persisted |
 | `SUB_HTTPS` | `1` / `0` | `0` | IP-certificate HTTPS subscription (needs port 80 reachable; falls back to HTTP with a warning) |
+| `SUB_PORT` | `8443` etc. | empty (random, keeps saved) | Pin the subscription port; combines with `SUB_HTTPS`. Conflicts with occupied ports (e.g. Reality on 443) abort with a clear error before anything changes; no silent port switching. On NAT hosts `NAT_SUB_PORT` means the same; setting both requires equal values |
 | `REALITY_DOMAIN` | `node.example.com` / `none` | empty (off) | Reality own-domain camouflage: the domain must resolve to this host (DNS only, no CDN proxy); certificate and local static site are automated, any failure falls back to a borrowed SNI; `none` disables |
 | `KEEP_CREDS` | `1` / `0` | `1` | Keep existing ports, credentials, and padding scheme when re-running deployment |
 
@@ -257,6 +259,14 @@ nyx uninstall      # Uninstall with ledger-based rollback and a three-part clean
 ---
 
 ## Optional Features
+
+### Reality own-domain camouflage
+
+Off by default. If you own a domain, point a subdomain's A record at this host (DNS only, no CDN proxy) and either accept the one-time prompt during install or preset `REALITY_DOMAIN=node.example.com`. Nyx then issues a certificate, serves a minimal local static site, and points the Reality handshake target at that site, so SNI, certificate, and IP agree with each other. Any failure along the way (DNS not propagated, certificate issuance, site health) falls back to a borrowed SNI with the reason printed; deployment is not blocked. `REALITY_DOMAIN=none` turns it off. Known limits: the local site negotiates ALPN `http/1.1` (no h2), and browsing the domain directly needs Reality on port 443; on other ports the camouflage still works but direct browsing does not, which is expected.
+
+### Egress rescue (`nyx save-ip`)
+
+When the egress IP location is wrong (judged to be in mainland China, breaking unlocks and access), `nyx save-ip` switches all egress to Cloudflare WARP and verifies the new egress; `nyx save-ip --off` restores the previous policy (direct, or the earlier WARP domain routing). It changes egress only and does not fix a blocked inbound IP. The WARP egress can itself be judged as mainland China or rejected by some services, and latency on free WARP routing can rise several-fold: this is an emergency measure, not a guarantee. If verification fails, the previous configuration is restored automatically.
 
 ### WARP routing unlock
 
@@ -354,6 +364,31 @@ Prefer the TCP plans (A or B) and keep Hysteria2 as an optional extra rather tha
 ### Does it work on a NAT host?
 
 Yes. Direct protocols need the forwarded port to equal the deployed port; Argo paths need no inbound port and serve as the fallback. Hysteria2 port hopping generally does not work behind NAT — leave hopping off.
+
+### What is Reality own-domain camouflage? Can I skip it?
+
+It is optional and off by default; skipping it keeps the borrowed-SNI
+mode and the default path unchanged. With your own domain resolving to
+this host (DNS only, no CDN proxy), accept the install prompt or preset
+`REALITY_DOMAIN=node.example.com`: certificate, local static site, and
+Reality target are set up automatically, and any failure falls back to a
+borrowed SNI with the reason printed. The local site negotiates ALPN
+`http/1.1` (no h2), and browsing the domain directly needs Reality on
+port 443.
+
+### My egress IP is judged to be in mainland China. What can I do?
+
+Run `nyx save-ip` to switch egress to Cloudflare WARP and verify the new
+egress location; `nyx save-ip --off` restores the previous policy. It
+changes egress only and does not fix a blocked inbound IP. Latency on
+free WARP routing can rise several-fold, so treat it as an emergency
+measure. Failed verification rolls back automatically.
+
+### Can I pin the subscription port, together with HTTPS?
+
+Yes: `SUB_PORT=8443` pins the port and combines with `SUB_HTTPS=1`.
+Conflicts with occupied ports such as Reality on 443 abort with a clear
+error before anything changes; Nyx never silently switches ports.
 
 ### What about the `/24` neighbor scan in SNI selection?
 
