@@ -38,7 +38,7 @@ echo "[config gen direct rule first]"
 python3 - <<'PYEOF' && ok "direct before warp; default unchanged" || bad "direct before warp"
 import json, os, re, subprocess, sys, tempfile
 src = open("nyx.sh", encoding="utf-8").read()
-block = next(b for b in re.findall(r"<<'PYEOF'\n(.*?)\nPYEOF", src, re.S) if "warp-out" in b)
+block = next(b for b in re.findall(r"<<'PYEOF'\n(.*?)\nPYEOF", src, re.S) if "warp-out" in b and "warp_domains" in b)
 base = {k: "0" for k in ["P_ARGO","P_REALITY_GRPC","P_ANYTLS","P_HY2","P_TUIC","P_SS","ENABLE_TFO","hy2_obfs_active"]}
 base.update({
  "P_REALITY_VISION":"1","WORK_DIR":"","REALITY_SNI":"www.microsoft.com","TLS_SNI":"www.microsoft.com",
