@@ -70,6 +70,11 @@ PROTOCOLS="${PROTOCOLS:-}"
 CERT_MODE="${CERT_MODE:-}"                 # self | acme
 ACME_DOMAIN="${ACME_DOMAIN:-}"
 REALITY_SNI="${SNI:-${REALITY_SNI:-}}"     # 具体域名 或 "auto" 自动优选
+REALITY_DOMAIN="${REALITY_DOMAIN:-}"       # Reality 自有域名伪装: 域名=启用, none=关 (空=向导询问/沿用已保存, 默认关)
+REALITY_OWN_ACTIVE=0                       # 部署期状态: 自有域名伪装是否已生效
+REALITY_DEST_HOST=""                       # Reality handshake 目标 (默认=SNI 域名, 自有域名时=127.0.0.1)
+REALITY_DEST_PORT=443                      # Reality handshake 目标端口
+REALITY_OWN_SITE_PORT=""                   # 本机静态站端口 (仅 127.0.0.1)
 ARGO_TOKEN="${ARGO_TOKEN:-}"
 ARGO_DOMAIN="${ARGO_DOMAIN:-}"
 ENABLE_ECH="${ENABLE_ECH:-}"               # 0 | 1 (默认 0，规避弱网与旧内核兼容问题)
@@ -1351,6 +1356,11 @@ run_sni_selector() {
 
 hot_swap_reality_sni() {
     local new_sni="$1"
+    if [ "$(nyx_setting_get REALITY_OWN_ENABLED)" = "1" ]; then
+        echo -e "${YELLOW}提示：当前为 Reality 自有域名伪装模式, 热更换借用 SNI 会与本机静态站目标不一致, 已跳过。${NC}"
+        echo -e "${DIM}如需改回借用 SNI: REALITY_DOMAIN=none 重新部署。${NC}"
+        return 1
+    fi
     if [ ! -f "${WORK_DIR}/singbox.json" ]; then
         echo -e "${RED}未检测到已部署的 Sing-box 配置，无法热更换。${NC}"
         return 1
@@ -2358,6 +2368,323 @@ issue_tls_certificate() {
     chmod 600 "${WORK_DIR}/cert/tls.key"
 }
 
+# --- Reality 自有域名伪装 (v1.1.0, 可选默认关) ---
+# 形态: Reality handshake 目标指向本机静态站 (127.0.0.1 高位端口, 域名正式证书),
+# SNI/证书/IP/内容自洽。选型: 复用 python3 标准库 TLS 服务, 不引入 nginx/Caddy;
+# sing-box 无静态站入站形态。站点仅监听回环, 不对外开端口, 公网只见 Reality 入站。
+# 任一步失败回退借用 SNI, 不阻断部署。静态站为极简中性页面, 无 Nyx 标识。
+
+reality_own_cert_file() { echo "${WORK_DIR}/cert/reality_own.crt"; }
+reality_own_key_file()  { echo "${WORK_DIR}/cert/reality_own.key"; }
+
+valid_domain_name() {
+    [[ "$1" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$ ]]
+}
+
+# 解析自有域名: 显式变量 (域名/none) > KEEP_CREDS 沿用已保存 > 关
+resolve_reality_own_domain() {
+    if [ "$REALITY_DOMAIN" = "none" ] || [ "$REALITY_DOMAIN" = "0" ]; then
+        echo ""; return 0
+    fi
+    if [ -n "$REALITY_DOMAIN" ]; then
+        echo "$REALITY_DOMAIN"; return 0
+    fi
+    if [ "${KEEP_CREDS:-1}" = "1" ]; then
+        nyx_setting_get "REALITY_OWN_DOMAIN"
+        return 0
+    fi
+    echo ""
+}
+
+# 域名解析结果须含本机公网 IP (v4 或 v6 任一命中); $1=域名 $2=IPv4 $3=IPv6
+reality_own_dns_ok() {
+    python3 - "$1" "$2" "$3" <<'PYEOF' >/dev/null 2>&1
+import socket, sys
+domain, ips = sys.argv[1], {x for x in sys.argv[2:4] if x}
+try:
+    got = {x[4][0] for x in socket.getaddrinfo(domain, 443, proto=socket.IPPROTO_TCP)}
+except Exception:
+    sys.exit(1)
+sys.exit(0 if got & ips else 1)
+PYEOF
+}
+
+# 证书存在、SAN 含域名且剩余 >30 天返回 0 (KEEP_CREDS 沿用, 免重复签发)
+reality_own_cert_valid() {
+    local crt
+    crt=$(reality_own_cert_file)
+    [ -s "$crt" ] && [ -s "$(reality_own_key_file)" ] || return 1
+    openssl x509 -in "$crt" -noout -checkend 2592000 >/dev/null 2>&1 || return 1
+    openssl x509 -in "$crt" -noout -ext subjectAltName 2>/dev/null | grep -q "DNS:$1"
+}
+
+write_reality_own_site() {
+    mkdir -p "${WORK_DIR}/site"
+    cat > "${WORK_DIR}/site/index.html" <<'EOF'
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Welcome</title></head>
+<body><h1>Welcome</h1><p>This site is under construction.</p></body>
+</html>
+EOF
+    cat > "${WORK_DIR}/site_server.py" <<'EOF'
+import argparse
+import http.server
+import os
+import ssl
+
+def make_handler(root):
+    class SiteHandler(http.server.BaseHTTPRequestHandler):
+        server_version = "WebServer"
+        sys_version = ""
+
+        def log_message(self, format, *args):
+            pass
+
+        def _reply(self, head_only):
+            path = self.path.split("?", 1)[0]
+            if path not in ("/", "/index.html"):
+                body = b"404 Not Found\n"
+                self.send_response(404)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if not head_only:
+                    self.wfile.write(body)
+                return
+            with open(os.path.join(root, "index.html"), "rb") as f:
+                body = f.read()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if not head_only:
+                self.wfile.write(body)
+
+        def do_GET(self):
+            self._reply(False)
+
+        def do_HEAD(self):
+            self._reply(True)
+
+    return SiteHandler
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--port", type=int, required=True)
+    parser.add_argument("--root", required=True)
+    parser.add_argument("--cert", required=True)
+    parser.add_argument("--key", required=True)
+    args = parser.parse_args()
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", args.port),
+                                             make_handler(args.root))
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.set_alpn_protocols(["http/1.1"])
+    ctx.load_cert_chain(args.cert, args.key)
+    server.socket = ctx.wrap_socket(server.socket, server_side=True)
+    server.serve_forever()
+
+if __name__ == "__main__":
+    main()
+EOF
+}
+
+stop_reality_own_site() {
+    if has_systemd && systemctl list-unit-files 2>/dev/null | grep -q "^nyx-site\.service"; then
+        systemctl stop nyx-site.service >/dev/null 2>&1 || true
+        systemctl disable nyx-site.service >/dev/null 2>&1 || true
+        rm -f /etc/systemd/system/nyx-site.service
+        systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
+    if [ -f "${WORK_DIR}/nyx-site.pid" ]; then
+        local pid
+        pid=$(tr -d ' \r\n' < "${WORK_DIR}/nyx-site.pid")
+        if [[ "$pid" =~ ^[0-9]+$ ]] && [ "$pid" != "$$" ]; then
+            kill "$pid" >/dev/null 2>&1 || true
+        fi
+        rm -f "${WORK_DIR}/nyx-site.pid"
+    fi
+}
+
+# 本机站健康检查: 经回环以域名 SNI 访问, 校验 TLS 与页面响应
+reality_own_site_ok() {
+    local domain="$1" port="$2" i
+    for i in 1 2 3 4 5; do
+        if curl -sk --noproxy '*' --max-time 3 --resolve "${domain}:${port}:127.0.0.1" \
+                "https://${domain}:${port}/" 2>/dev/null | grep -q "Welcome"; then
+            return 0
+        fi
+        sleep 0.6
+    done
+    return 1
+}
+
+# 回退借用 SNI: $1=原因 $2=域名; 不阻断部署
+reality_own_fallback() {
+    echo -e "  ${YELLOW}提示：Reality 自有域名伪装未生效 ($1), 已回退借用 SNI 模式, 节点照常部署。${NC}"
+    stop_reality_own_site
+    REALITY_OWN_ACTIVE=0
+    if [ "$REALITY_SNI" = "$2" ] || [ -z "$REALITY_SNI" ]; then
+        REALITY_SNI="${REALITY_FALLBACK_SNI:-www.microsoft.com}"
+    fi
+    REALITY_DEST_HOST="$REALITY_SNI"
+    REALITY_DEST_PORT=443
+    nyx_setting_set "REALITY_OWN_ENABLED" "0"
+    [ -n "$2" ] && nyx_setting_set "REALITY_OWN_DOMAIN" "$2"
+    audit_log "reality-own-domain fallback: $1"
+}
+
+# 启用自有域名伪装: DNS 检查 -> 证书 (复用 acme.sh HTTP-01) -> 本机站 -> 健康检查
+# $1=公网 IPv4 $2=公网 IPv6; 成功 0, 关/回退 1 (调用方不中止)
+setup_reality_own_domain() {
+    local server_ip="$1" server_ipv6="$2" domain
+    REALITY_OWN_ACTIVE=0
+    REALITY_DEST_HOST="$REALITY_SNI"
+    REALITY_DEST_PORT=443
+    domain=$(resolve_reality_own_domain)
+    if [ -z "$domain" ]; then
+        nyx_setting_set "REALITY_OWN_ENABLED" "0"
+        if [ "$REALITY_DOMAIN" = "none" ] || [ "$REALITY_DOMAIN" = "0" ]; then
+            nyx_setting_set "REALITY_OWN_DOMAIN" ""
+            manifest_set "REALITY_OWN_DOMAIN" ""
+        fi
+        return 1
+    fi
+    if [ $((P_REALITY_VISION + P_REALITY_GRPC)) -eq 0 ]; then
+        reality_own_fallback "未选择 Reality 协议" "$domain"; return 1
+    fi
+    if [ "$VPS_MODE" = "2" ]; then
+        reality_own_fallback "NAT 模式直连不可达" "$domain"; return 1
+    fi
+    if ! valid_domain_name "$domain"; then
+        reality_own_fallback "域名格式无效: ${domain}" "$domain"; return 1
+    fi
+    show_progress 52 "正在配置 Reality 自有域名伪装 (${domain})..."
+    if ! reality_own_dns_ok "$domain" "$server_ip" "$server_ipv6"; then
+        reality_own_fallback "域名解析未指向本机公网 IP, 请检查 A/AAAA 记录 (仅 DNS, 不要开 CDN 代理)" "$domain"
+        return 1
+    fi
+    mkdir -p "${WORK_DIR}/cert"
+    manifest_set "REALITY_OWN_DOMAIN" "$domain"
+    if ! reality_own_cert_valid "$domain"; then
+        # HTTP-01 需要 80 空闲; 与 IP 证书订阅共用 80, 先后签发不冲突, 被占则回退
+        if is_port_in_use 80; then
+            reality_own_fallback "80 端口被占用, 证书无法签发" "$domain"; return 1
+        fi
+        ensure_acme "$domain" || { reality_own_fallback "acme.sh 安装失败" "$domain"; return 1; }
+        open_firewall_port 80 "tcp"
+        /root/.acme.sh/acme.sh --set-default-ca --server letsencrypt >/dev/null 2>&1 || true
+        local listen_flag=""
+        [ "${ADDR_FAMILY_CODE:-}" = "v6only" ] && listen_flag="--listen-v6"
+        # shellcheck disable=SC2086
+        if ! /root/.acme.sh/acme.sh --issue -d "$domain" --standalone $listen_flag \
+                --keylength ec-256 --force >/dev/null 2>&1; then
+            reality_own_fallback "证书签发失败, 请检查解析与 80 端口可达性" "$domain"; return 1
+        fi
+        /root/.acme.sh/acme.sh --install-cert -d "$domain" --ecc \
+            --key-file "$(reality_own_key_file)" \
+            --fullchain-file "$(reality_own_cert_file)" \
+            --reloadcmd "systemctl restart nyx-site 2>/dev/null || true" >/dev/null 2>&1 || true
+        if ! reality_own_cert_valid "$domain"; then
+            reality_own_fallback "证书签发后校验未通过" "$domain"; return 1
+        fi
+        chmod 600 "$(reality_own_key_file)"
+    fi
+    REALITY_OWN_SITE_PORT=$(alloc_port "REALITY_OWN_SITE" 18000 19000)
+    write_reality_own_site
+    create_systemd_service "nyx-site" "Web Server" \
+        "/usr/bin/python3 ${WORK_DIR}/site_server.py --port ${REALITY_OWN_SITE_PORT} --root ${WORK_DIR}/site --cert $(reality_own_cert_file) --key $(reality_own_key_file)"
+    if ! reality_own_site_ok "$domain" "$REALITY_OWN_SITE_PORT"; then
+        reality_own_fallback "本机静态站健康检查未通过" "$domain"; return 1
+    fi
+    REALITY_SNI="$domain"
+    REALITY_DEST_HOST="127.0.0.1"
+    REALITY_DEST_PORT="$REALITY_OWN_SITE_PORT"
+    REALITY_OWN_ACTIVE=1
+    nyx_setting_set "REALITY_OWN_ENABLED" "1"
+    nyx_setting_set "REALITY_OWN_DOMAIN" "$domain"
+    audit_log "reality-own-domain enabled"
+    echo -e "  ${GREEN}Reality 自有域名伪装已生效: SNI=${domain}, handshake 目标=本机静态站 (127.0.0.1:${REALITY_OWN_SITE_PORT})。${NC}"
+    echo -e "  ${DIM}提示：浏览器直访 https://${domain} 需 Reality 占用 443 (PREFER_443=1); 非 443 时伪装仍成立, 直访不通属预期。${NC}"
+    return 0
+}
+
+# doctor 只读检查: 自有域名伪装 (未启用只报信息行)
+doctor_reality_own() {
+    if [ "$(nyx_setting_get REALITY_OWN_ENABLED)" != "1" ]; then
+        doctor_report info "Reality 自有域名伪装未启用 (借用 SNI 模式)"
+        return 0
+    fi
+    local domain masked probe p_status p_count p_ms
+    domain=$(nyx_setting_get REALITY_OWN_DOMAIN)
+    masked="***.${domain#*.}"
+    [ "$masked" = "***.${domain}" ] && masked="***"
+    doctor_report pass "Reality 自有域名伪装已启用 (域名 ${masked}, 已遮蔽首段)"
+    if [ -n "$domain" ]; then
+        probe=$(doctor_dns_probe "$domain" A)
+        read -r p_status p_count p_ms <<EOF
+$probe
+EOF
+        if [ "$p_status" = "ok" ]; then
+            doctor_report pass "自有域名 DNS A 解析正常 (${p_count} 个结果, ${p_ms}ms)"
+        else
+            doctor_report warn "自有域名 DNS A 解析失败; 下一步: 检查 A 记录是否指向本机且未开 CDN 代理"
+        fi
+    fi
+    local crt
+    crt=$(reality_own_cert_file)
+    if [ -s "$crt" ] && command -v openssl >/dev/null 2>&1; then
+        if openssl x509 -in "$crt" -noout -checkend 0 >/dev/null 2>&1; then
+            local exp
+            exp=$(openssl x509 -in "$crt" -noout -enddate 2>/dev/null | cut -d= -f2-)
+            if openssl x509 -in "$crt" -noout -checkend 604800 >/dev/null 2>&1; then
+                doctor_report pass "自有域名证书有效 (到期 ${exp})"
+            else
+                doctor_report warn "自有域名证书 7 天内到期 (${exp}); 下一步: 确认 acme.sh 续期 cron, 或重新部署"
+            fi
+        else
+            doctor_report fail "自有域名证书已过期; 下一步: 重新部署续期, 期间建议回退借用 SNI"
+        fi
+    else
+        doctor_report fail "自有域名伪装已启用但证书缺失; 下一步: 重新部署签发"
+    fi
+    local site_port=""
+    [ -f "${CONF_DIR}/ports.env" ] && site_port=$(grep "^REALITY_OWN_SITE=" "${CONF_DIR}/ports.env" 2>/dev/null | tail -n 1 | cut -d= -f2 | tr -d ' \r\n')
+    if [ -n "$domain" ] && [[ "$site_port" =~ ^[0-9]+$ ]]; then
+        if curl -sk --noproxy '*' --max-time 3 --resolve "${domain}:${site_port}:127.0.0.1" \
+                "https://${domain}:${site_port}/" 2>/dev/null | grep -q "Welcome"; then
+            doctor_report pass "本机静态站响应正常 (127.0.0.1:${site_port})"
+        else
+            doctor_report fail "本机静态站无响应 (127.0.0.1:${site_port}); 下一步: systemctl status nyx-site 查看原因"
+        fi
+    else
+        doctor_report warn "未找到本机静态站端口记录; 下一步: 重新部署"
+    fi
+    # dest 连通性: 配置 handshake 目标应为回环静态站
+    local dest=""
+    if [ -f "${WORK_DIR}/singbox.json" ]; then
+        dest=$(python3 - "${WORK_DIR}/singbox.json" <<'PYEOF' 2>/dev/null
+import json, sys
+cfg = json.load(open(sys.argv[1]))
+for ib in cfg.get("inbounds", []):
+    hs = ib.get("tls", {}).get("reality", {}).get("handshake", {})
+    if hs:
+        print(f"{hs.get('server','')}:{hs.get('server_port','')}")
+        break
+PYEOF
+)
+    fi
+    case "$dest" in
+        "127.0.0.1:${site_port}")
+            doctor_report pass "Reality handshake 目标指向本机静态站 (${dest})" ;;
+        "")
+            doctor_report warn "未在配置中找到 Reality handshake 目标; 下一步: 重新部署" ;;
+        *)
+            doctor_report warn "Reality handshake 目标为 ${dest}, 非本机静态站; 可能已回退借用 SNI, 下一步: 重新部署并查看回退原因" ;;
+    esac
+}
+
 # ------------------------------------------------------------------------------
 # Systemd 服务托管与安全启停 (统一 nyx-* 服务名)
 # ------------------------------------------------------------------------------
@@ -2394,7 +2721,7 @@ EOF
 }
 
 stop_all_services() {
-    local units=("nyx-singbox" "nyx-argo-router" "nyx-cloudflared" "nyx-snell" "nyx-sudoku" "nyx-sub" "nyx-hy2-hop")
+    local units=("nyx-singbox" "nyx-argo-router" "nyx-cloudflared" "nyx-snell" "nyx-sudoku" "nyx-sub" "nyx-hy2-hop" "nyx-site")
     if has_systemd; then
         for u in "${units[@]}"; do
             if systemctl list-unit-files 2>/dev/null | grep -q "^${u}\.service"; then
@@ -2599,7 +2926,7 @@ count_established_for_ports() {
 cmd_status() {
     panel_top "Nyx v${NYX_VERSION} 运行状态"
     if has_systemd; then
-        for u in nyx-singbox nyx-argo-router nyx-cloudflared nyx-snell nyx-sudoku nyx-sub nyx-hy2-hop mita; do
+        for u in nyx-singbox nyx-argo-router nyx-cloudflared nyx-snell nyx-sudoku nyx-sub nyx-hy2-hop nyx-site mita; do
             if systemctl list-unit-files 2>/dev/null | grep -q "^${u}\.service"; then
                 local st
                 st=$(systemctl is-active "${u}.service" 2>/dev/null) || true
@@ -2646,6 +2973,9 @@ cmd_status() {
     [ -n "$saved_family" ] && echo -e "${DIM}│${NC}  ${CYAN}地址族:${NC} ${saved_family}"
     if [ "$(nyx_setting_get WARP_UNLOCK_ENABLED)" = "1" ]; then
         echo -e "${DIM}│${NC}  ${CYAN}WARP 解锁:${NC} 已开启 ($(warp_domain_desc))"
+    fi
+    if [ "$(nyx_setting_get REALITY_OWN_ENABLED)" = "1" ]; then
+        echo -e "${DIM}│${NC}  ${CYAN}Reality 伪装:${NC} 自有域名 ($(nyx_setting_get REALITY_OWN_DOMAIN))"
     fi
     panel_bottom
 }
@@ -3032,6 +3362,8 @@ EOF
     else
         doctor_report info "WARP 解锁未启用"
     fi
+
+    doctor_reality_own
 
     if [ "$(resolve_sub_https)" = "1" ]; then
         local cert_file end_epoch now_epoch remain_days
@@ -3495,12 +3827,15 @@ cmd_uninstall() {
     acme_by_nyx=$(manifest_get "ACME_INSTALLED_BY_NYX")
     acme_domain=$(manifest_get "ACME_DOMAIN")
     ip_cert_ip=$(manifest_get "IP_CERT_IP")
+    local reality_own_domain
+    reality_own_domain=$(manifest_get "REALITY_OWN_DOMAIN")
     deps_installed=$(manifest_get "DEPS_INSTALLED")
 
     stop_all_services
     stop_sub_server
     rollback_all_firewall_ports
-    cleaned="${cleaned}\n  - systemd 服务与进程 (含 nyx-hy2-hop)"
+    cleaned="${cleaned}\n  - systemd 服务与进程 (含 nyx-hy2-hop, nyx-site 本机静态站)"
+    [ -n "$reality_own_domain" ] && cleaned="${cleaned}\n  - Reality 自有域名证书与静态站文件 (随工作目录删除; 域名 DNS 记录请自行删除)"
     if [ -n "$NYX_FW_ROLLBACK_FAILED" ]; then
         failed="${failed}\n  - 防火墙规则残留:${NYX_FW_ROLLBACK_FAILED} (手动: iptables -D INPUT -p <协议> --dport <端口> -j ACCEPT)"
     else
@@ -3521,9 +3856,10 @@ cmd_uninstall() {
             crontab -l 2>/dev/null | grep -v "acme.sh" | crontab - 2>/dev/null || true
             rm -rf /root/.acme.sh
             cleaned="${cleaned}\n  - acme.sh 本体、证书与续期 cron (Nyx 安装)"
-        elif [ -n "$acme_domain" ] || [ -n "$ip_cert_ip" ]; then
+        elif [ -n "$acme_domain" ] || [ -n "$ip_cert_ip" ] || [ -n "$reality_own_domain" ]; then
             [ -n "$acme_domain" ] && rm -rf "/root/.acme.sh/${acme_domain}" "/root/.acme.sh/${acme_domain}_ecc"
             [ -n "$ip_cert_ip" ] && rm -rf "/root/.acme.sh/${ip_cert_ip}" "/root/.acme.sh/${ip_cert_ip}_ecc"
+            [ -n "$reality_own_domain" ] && rm -rf "/root/.acme.sh/${reality_own_domain}" "/root/.acme.sh/${reality_own_domain}_ecc"
             retained="${retained}\n  - 用户原有 acme.sh (已仅删除 Nyx 域名/IP 证书目录, 续期条目随证书目录失效)"
         else
             retained="${retained}\n  - /root/.acme.sh (无 Nyx 安装标记, 未动)"
@@ -3579,6 +3915,7 @@ expected_units() {
     [ "${P_SNELL:-0}" = "1" ] && units="${units} nyx-snell"
     [ "${P_SUDOKU:-0}" = "1" ] && units="${units} nyx-sudoku"
     [ "${P_MIERU:-0}" = "1" ] && units="${units} mita"
+    [ "$(nyx_setting_get REALITY_OWN_ENABLED)" = "1" ] && units="${units} nyx-site"
     echo "${units# }"
 }
 
@@ -3678,7 +4015,27 @@ interactive_wizard() {
         PROTOCOLS="${PROTOCOLS:-A}"
         apply_protocol_selection "$PROTOCOLS" || apply_protocol_selection "A"
         CERT_MODE="${CERT_MODE:-self}"
-        if [ "${REALITY_SNI:-}" = "auto" ]; then
+        # 自有域名伪装: REALITY_DOMAIN 预设优先; 未设且交互终端时开头只问一次,
+        # 无人值守不阻塞 (默认关, KEEP_CREDS 沿用已保存域名在部署期解析)
+        if [ -z "$REALITY_DOMAIN" ] && [ "$AUTO_MODE" = "1" ] && [ -t 0 ] \
+            && [ $((P_REALITY_VISION + P_REALITY_GRPC)) -gt 0 ]; then
+            echo -e "\n${CYAN}Reality 自有域名伪装 (可选, 默认关): 有自有域名并已解析到本机时, 伪装目标可用自己的域名与证书, SNI/证书/IP 自洽; 无域名直接回车跳过, 走借用 SNI。${NC}"
+            local own_in="" own_dom=""
+            prompt_read "是否启用自有域名伪装? [y/N] (默认 N): " own_in
+            if [[ "${own_in:-N}" =~ ^[Yy]$ ]]; then
+                prompt_read "请输入已解析到本机的域名 (例如 node.example.com): " own_dom
+                [ -n "$own_dom" ] && REALITY_DOMAIN="$own_dom"
+            fi
+        fi
+        if [ -n "$REALITY_DOMAIN" ] && [ "$REALITY_DOMAIN" != "none" ] && [ "$REALITY_DOMAIN" != "0" ]; then
+            # 失败回退目标: 显式 SNI (非 auto) 优先, 否则默认借用域名
+            if [ -n "${REALITY_SNI:-}" ] && [ "$REALITY_SNI" != "auto" ]; then
+                REALITY_FALLBACK_SNI="$REALITY_SNI"
+            else
+                REALITY_FALLBACK_SNI="www.microsoft.com"
+            fi
+            REALITY_SNI="$REALITY_DOMAIN"
+        elif [ "${REALITY_SNI:-}" = "auto" ]; then
             install_deps
             write_sni_scanner
             python3 "${WORK_DIR}/sni_scanner.py" --mode curated --top 3 --out "${WORK_DIR}/sni_results.json" >/dev/null 2>&1 || true
@@ -3788,7 +4145,35 @@ interactive_wizard() {
         fi
     fi
 
-    if [ $((P_REALITY_VISION + P_REALITY_GRPC + P_HY2 + P_TUIC + P_ANYTLS)) -gt 0 ]; then
+    # Reality 自有域名伪装: SNI 步骤明显提示一次, 可选默认关; 选关走现有借用 SNI
+    local own_saved="" own_default="N"
+    if [ $((P_REALITY_VISION + P_REALITY_GRPC)) -gt 0 ] && [ "$VPS_MODE" = "1" ]; then
+        [ "${KEEP_CREDS:-1}" = "1" ] && own_saved=$(nyx_setting_get "REALITY_OWN_DOMAIN")
+        [ -n "$own_saved" ] && own_default="Y"
+        echo -e "  ${CYAN}Reality 自有域名伪装 (可选): 有自有域名并已解析到本机 (仅 DNS, 不要开 CDN 代理) 时,${NC}"
+        echo -e "  ${CYAN}伪装目标可用自己的域名与正式证书, SNI/证书/IP 自洽; 无域名选 N 走借用 SNI, 不影响使用。${NC}"
+        echo -e "  ${DIM}启用后 DNS/证书/静态站全自动, 任一步失败自动回退借用 SNI, 不阻断部署。${NC}"
+        local own_in=""
+        prompt_read "是否启用 Reality 自有域名伪装? [y/N] (默认 ${own_default}${own_saved:+，当前 ${own_saved}}): " own_in
+        if [[ "${own_in:-$own_default}" =~ ^[Yy]$ ]]; then
+            local own_dom=""
+            prompt_read "请输入已解析到本机的域名${own_saved:+ (回车沿用 ${own_saved})} (例如 node.example.com): " own_dom
+            own_dom="${own_dom:-$own_saved}"
+            if [ -n "$own_dom" ]; then
+                REALITY_DOMAIN="$own_dom"
+                REALITY_FALLBACK_SNI="www.microsoft.com"
+                REALITY_SNI="$own_dom"
+            else
+                REALITY_DOMAIN="none"
+            fi
+        else
+            REALITY_DOMAIN="none"
+        fi
+    fi
+
+    if [ -n "$REALITY_DOMAIN" ] && [ "$REALITY_DOMAIN" != "none" ]; then
+        : # 自有域名模式跳过借用 SNI 优选, REALITY_SNI 已设为自有域名
+    elif [ $((P_REALITY_VISION + P_REALITY_GRPC + P_HY2 + P_TUIC + P_ANYTLS)) -gt 0 ]; then
         run_sni_selector "www.microsoft.com"
         REALITY_SNI="$SELECTED_SNI"
     else
@@ -4061,6 +4446,8 @@ deploy_all() {
     fi
 
     # 2. 证书与独立凭证
+    # Reality 自有域名伪装先行 (默认关零影响; 失败回退借用 SNI 并修正 REALITY_SNI)
+    setup_reality_own_domain "$server_ip" "$server_ipv6" || true
     TLS_IS_OFFICIAL=0
     TLS_SNI="$REALITY_SNI"
     if [ $need_cert -eq 1 ]; then
@@ -4120,6 +4507,8 @@ deploy_all() {
 
     # 离散分配端口（支持标准 443 优先分配给主力直连 TCP 协议）
     USED_PORTS_IN_RUN=""
+    [ "$REALITY_OWN_ACTIVE" = "1" ] && [ -n "$REALITY_OWN_SITE_PORT" ] \
+        && USED_PORTS_IN_RUN=" ${REALITY_OWN_SITE_PORT}"
     local p_argo_entry=0 p_argo_vl=0 p_argo_vm=0 p_argo_tr=0
     local p_rel_v=0 p_rel_g=0 p_hy2=0 p_tuic=0 p_anytls=0 p_ss=0 p_snell=0 p_mieru=0 p_sudoku=0
     local assigned_443=0
@@ -4236,6 +4625,7 @@ deploy_all() {
         export p_argo_vl p_argo_vm p_argo_tr p_rel_v p_rel_g p_anytls p_hy2 p_tuic p_ss
         export uuid_argo_vl uuid_argo_vm uuid_argo_tr uuid_rel_v uuid_rel_g uuid_tuic
         export urlpath_vl urlpath_vm urlpath_tr grpc_service REALITY_SNI TLS_SNI reality_priv reality_sid
+        export REALITY_DEST_HOST REALITY_DEST_PORT
         export pass_anytls pass_hy2 pass_tuic pass_ss ss_method anytls_padding_json WORK_DIR OUTBOUND_STRATEGY
         export hy2_obfs_active pass_hy2_obfs
         export warp_active warp_domains warp_direct_domains WARP_PRIVATE_KEY WARP_PEER_PUB WARP_ENDPOINT_HOST
@@ -4251,6 +4641,8 @@ tfo = flag("ENABLE_TFO")
 work_dir = os.environ["WORK_DIR"]
 reality_sni = os.environ["REALITY_SNI"]
 tls_sni = os.environ["TLS_SNI"]
+reality_dest = os.environ.get("REALITY_DEST_HOST") or reality_sni
+reality_dest_port = int(os.environ.get("REALITY_DEST_PORT") or 443)
 ob_strat = os.environ.get("OUTBOUND_STRATEGY", "prefer_ipv4")
 inbounds = []
 
@@ -4308,7 +4700,7 @@ if flag("P_REALITY_VISION"):
             "server_name": reality_sni,
             "reality": {
                 "enabled": True,
-                "handshake": {"server": reality_sni, "server_port": 443},
+                "handshake": {"server": reality_dest, "server_port": reality_dest_port},
                 "private_key": os.environ["reality_priv"],
                 "short_id": [os.environ["reality_sid"]]
             }
@@ -4329,7 +4721,7 @@ if flag("P_REALITY_GRPC"):
             "server_name": reality_sni,
             "reality": {
                 "enabled": True,
-                "handshake": {"server": reality_sni, "server_port": 443},
+                "handshake": {"server": reality_dest, "server_port": reality_dest_port},
                 "private_key": os.environ["reality_priv"],
                 "short_id": [os.environ["reality_sid"]]
             }
