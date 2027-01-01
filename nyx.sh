@@ -2160,7 +2160,7 @@ save_ip_probe_direct() {
 # 由 save_ip_apply_config on <port> 注入, 验证后 save_ip_remove_probe 移除) 查 trace。
 # 不能另起临时 sing-box 实例: 与主服务同用一个 WARP 私钥时, WireGuard 同身份双客户端
 # 会互相抢占对端端点, 探针与主流量都可能断。输出 "loc warp ip", 失败原因记
-# SAVE_IP_PROBE_ERROR 并返回 1 (调用方降级明示, 不回滚已生效配置)。
+# SAVE_IP_PROBE_ERROR 并返回 1 (调用方自动回滚, 不留未经验证的全局出站)。
 save_ip_probe_warp() {
     local port="$1" out err_file tries=0
     SAVE_IP_PROBE_ERROR=""
@@ -2255,9 +2255,11 @@ if mode == "on":
             sys.exit(1)
         addrs = [os.environ["WARP_ADDR_V4"] + "/32"]
         if os.environ.get("WARP_ADDR_V6"):
-            addrs.append(os.environ["WARP_ADDR_V6"] + "/128")
+            addrs.append(os.environ["WARP_ADDR_V6"].split("/")[0] + "/128")
         peer = {
-            "address": os.environ.get("WARP_ENDPOINT_HOST") or "engage.cloudflareclient.com",
+            "address": (os.environ.get("WARP_ENDPOINT_HOST") or "engage.cloudflareclient.com").rsplit(":", 1)[0]
+                       if (os.environ.get("WARP_ENDPOINT_HOST") or "").count(":") == 1
+                       else (os.environ.get("WARP_ENDPOINT_HOST") or "engage.cloudflareclient.com"),
             "port": int(os.environ.get("WARP_ENDPOINT_PORT") or 2408),
             "public_key": os.environ["WARP_PEER_PUB"],
             "allowed_ips": ["0.0.0.0/0", "::/0"],
@@ -2410,8 +2412,15 @@ EOF
         panel_row "WARP 出口定位: ${loc} (warp=${warp_flag:-off})"
         [ "$loc" = "CN" ] && panel_row "${YELLOW}注意: WARP 出口仍被判中国大陆, 解锁效果可能不达预期; 可 nyx save-ip --off 恢复。${NC}"
     else
+        # 验证失败即回滚: 全局出站未经证实可用时不能留坏配置 (全部节点会断)
         probe_reason=$(tail -n 1 "$probe_err_file" 2>/dev/null)
-        panel_row "${YELLOW}WARP 出口验证未完成 (${probe_reason:-未取得探针端口}), 配置已生效; 请用客户端实际访问确认。${NC}"
+        [ "$probe_err_file" != "/dev/null" ] && rm -f "$probe_err_file"
+        cp -f "${WORK_DIR}/singbox.json.bak-saveip" "${WORK_DIR}/singbox.json" 2>/dev/null || true
+        save_ip_restart_singbox || true
+        nyx_setting_set "SAVE_IP_ENABLED" "0"
+        echo -e "  ${RED}WARP 出口验证失败 (${probe_reason:-未取得探针端口}), 已自动回滚到操作前配置, 节点恢复原出站。${NC}"
+        panel_row "可稍后重试 nyx save-ip; 若反复失败, 运行 nyx doctor 并查看 journalctl -u nyx-singbox。"
+        panel_bottom; return 1
     fi
     [ "$probe_err_file" != "/dev/null" ] && rm -f "$probe_err_file"
     # 4. 移除临时探针入站并重启, 恢复常态配置形态
@@ -2437,6 +2446,8 @@ try:
     peer = cfg["peers"][0]
     ep = peer["endpoint"]
     host = ep.get("host") or "engage.cloudflareclient.com"
+    # 注册响应 host 形如 engage.cloudflareclient.com:2408 (带端口), peer address 须为纯主机名
+    host = host.rsplit(":", 1)[0] if host.count(":") == 1 else host
     addrs = cfg["interface"]["addresses"]
     reserved = list(base64.b64decode(cfg.get("client_id", "")))
     if not peer.get("public_key") or not addrs.get("v4"):
@@ -2445,7 +2456,7 @@ try:
     print(f"WARP_ENDPOINT_HOST={host}")
     print("WARP_ENDPOINT_PORT=2408")
     print(f"WARP_ADDR_V4={addrs['v4']}")
-    print(f"WARP_ADDR_V6={addrs.get('v6','')}")
+    print(f"WARP_ADDR_V6={str(addrs.get('v6','')).split('/')[0]}")
     print("WARP_RESERVED=" + ",".join(str(b) for b in reserved))
 except Exception:
     sys.exit(1)
@@ -5209,9 +5220,11 @@ route_rules = []
 if flag("warp_active") and os.environ.get("WARP_PRIVATE_KEY"):
     warp_addrs = [os.environ["WARP_ADDR_V4"] + "/32"]
     if os.environ.get("WARP_ADDR_V6"):
-        warp_addrs.append(os.environ["WARP_ADDR_V6"] + "/128")
+        warp_addrs.append(os.environ["WARP_ADDR_V6"].split("/")[0] + "/128")
     peer = {
-        "address": os.environ.get("WARP_ENDPOINT_HOST") or "engage.cloudflareclient.com",
+        "address": (os.environ.get("WARP_ENDPOINT_HOST") or "engage.cloudflareclient.com").rsplit(":", 1)[0]
+                   if (os.environ.get("WARP_ENDPOINT_HOST") or "").count(":") == 1
+                   else (os.environ.get("WARP_ENDPOINT_HOST") or "engage.cloudflareclient.com"),
         "port": int(os.environ.get("WARP_ENDPOINT_PORT") or 2408),
         "public_key": os.environ["WARP_PEER_PUB"],
         "allowed_ips": ["0.0.0.0/0", "::/0"],
