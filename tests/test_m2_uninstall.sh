@@ -48,7 +48,7 @@ cmd_sub_on 0 >/dev/null 2>&1 && bad "zero mins" || ok "zero mins rejected"
 cmd_sub_on 99999 >/dev/null 2>&1 && bad "huge mins" || ok "huge mins rejected"
 
 echo "[static assertions]"
-grep -q '"nyx-hy2-hop")' nyx.sh && ok "hop unit in stop list" || bad "hop unit stop list"
+grep -q '"nyx-hy2-hop" "nyx-site")' nyx.sh && ok "hop unit in stop list" || bad "hop unit stop list"
 grep -q 'nyx-sub.deadline' nyx.sh && ok "sub timeout auto-revoke wired" || bad "sub revoke"
 grep -q '卸载报告' nyx.sh && grep -q '保留项' nyx.sh && ok "uninstall report sections" || bad "uninstall report"
 grep -q '健康检查' nyx.sh && ok "deploy health check" || bad "health check"
