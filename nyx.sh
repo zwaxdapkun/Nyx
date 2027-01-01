@@ -2148,12 +2148,64 @@ save_ip_parse_trace() {
 
 # 诊断当前直连出口定位; 输出 "loc warp ip", 失败返回 1 (调用方降级明示, 不阻断)
 save_ip_probe_direct() {
-    local out
-    out=$(curl -fsS --connect-timeout 5 --max-time 10 \
-        "https://www.cloudflare.com/cdn-cgi/trace" 2>/dev/null) || return 1
-    out=$(printf '%s' "$out" | save_ip_parse_trace)
-    [ -n "$out" ] || return 1
-    echo "$out"
+    local out url
+    for url in "https://www.cloudflare.com/cdn-cgi/trace" \
+               "https://one.one.one.one/cdn-cgi/trace"; do
+        out=$(curl -fsS --connect-timeout 5 --max-time 10 "$url" 2>/dev/null) || continue
+        out=$(printf '%s' "$out" | save_ip_parse_trace)
+        if [ -n "$out" ]; then echo "$out"; return 0; fi
+    done
+    return 1
+}
+
+# 经临时 socks 入站发一次 HTTP 请求; 输出 "http_code size_download",
+# curl 传输层失败 (连接/超时/TLS) 返回非 0。不用 -f: 403 等 HTTP 状态码
+# 本身证明 TCP+TLS+响应通路已通 (目标拒绝出口 IP/UA 不等于节点不通),
+# 状态码不判失败, 只认连接失败。
+save_ip_http_via() {
+    local port="$1" url="$2" range="${3:-}"
+    local args=(-sS --connect-timeout 3 --max-time 10
+        --socks5-hostname "127.0.0.1:${port}"
+        -o /dev/null -w '%{http_code} %{size_download}')
+    [ -n "$range" ] && args+=(-r "$range")
+    curl "${args[@]}" "$url"
+}
+
+# 多目标任一拿到 HTTP 响应即通过; 全部连接失败才失败 (末次错误写 err_file)
+save_ip_http_any() {
+    local port="$1" err_file="$2"; shift 2
+    local url meta code
+    for url in "$@"; do
+        if meta=$(save_ip_http_via "$port" "$url" 2>"$err_file"); then
+            code="${meta%% *}"
+            [ -n "$code" ] && [ "$code" != "000" ] && return 0
+        fi
+    done
+    return 1
+}
+
+# 大响应验证: 多目标任一完整下载 >=200KB 通过; 目标以 403 等状态码
+# 拒绝但拿到 HTTP 响应也通过 (通路已证, 状态码不判失败); 全部连接
+# 失败才失败。Range 目标只取前 256KB, 不整文件下载。
+save_ip_probe_download() {
+    local port="$1" err_file="$2" saw_response=0 meta code size t url range
+    local targets=(
+        "https://speed.cloudflare.com/__down?bytes=262144|"
+        "https://proof.ovh.net/files/1Mb.dat|0-262143"
+        "https://speed.hetzner.de/100MB.bin|0-262143"
+    )
+    for t in "${targets[@]}"; do
+        url="${t%%|*}"; range="${t#*|}"
+        if meta=$(save_ip_http_via "$port" "$url" "$range" 2>"$err_file"); then
+            code="${meta%% *}"; size="${meta##* }"
+            if [ -n "$code" ] && [ "$code" != "000" ]; then
+                saw_response=1
+                case "$size" in (*[!0-9]*|"") size=0 ;; esac
+                [ "$size" -ge 204800 ] && return 0
+            fi
+        fi
+    done
+    [ "$saw_response" -eq 1 ]
 }
 
 # 经 WARP 验证新出口: 用主 sing-box 实例的临时回环 socks 入站 (tag nyx-saveip-probe,
@@ -2167,11 +2219,15 @@ save_ip_probe_warp() {
     err_file=$(mktemp) || { SAVE_IP_PROBE_ERROR="无法创建临时文件"; return 1; }
     out=""
     while [ $tries -lt 5 ]; do
-        if out=$(curl -fsS --connect-timeout 3 --max-time 8 \
-            --socks5-hostname "127.0.0.1:${port}" \
-            "https://www.cloudflare.com/cdn-cgi/trace" 2>"$err_file"); then
-            break
-        fi
+        local trace_url
+        for trace_url in "https://www.cloudflare.com/cdn-cgi/trace" \
+                         "https://one.one.one.one/cdn-cgi/trace"; do
+            if out=$(curl -fsS --connect-timeout 3 --max-time 8 \
+                --socks5-hostname "127.0.0.1:${port}" \
+                "$trace_url" 2>"$err_file"); then
+                break 2
+            fi
+        done
         out=""; tries=$((tries + 1)); sleep 1
     done
     if [ -z "$out" ]; then
@@ -2188,21 +2244,25 @@ save_ip_probe_warp() {
     fi
     # 客户端等价验证: trace 通不等于节点可用。客户端流量含非 Cloudflare 域名、
     # IP 字面目标、UDP DNS 与较大响应, 任一不通都会表现为节点全挂, 须逐项验。
-    local check_name check_url
-    for check_name in domain ip download; do
-        case "$check_name" in
-            domain)   check_url="https://example.com/" ;;
-            ip)       check_url="https://1.1.1.1/cdn-cgi/trace" ;;
-            download) check_url="https://speed.cloudflare.com/__down?bytes=262144" ;;
-        esac
-        if ! curl -fsS --connect-timeout 3 --max-time 10 \
-            --socks5-hostname "127.0.0.1:${port}" "$check_url" \
-            -o /dev/null 2>"$err_file"; then
-            SAVE_IP_PROBE_ERROR="客户端等价验证失败 (${check_name}): $(tail -n 1 "$err_file" 2>/dev/null)"
-            echo "$SAVE_IP_PROBE_ERROR" >&2
-            rm -f "$err_file"; return 1
-        fi
-    done
+    # 每项多目标任一通即过, HTTP 状态码 (403 等) 不判失败, 只认连接失败:
+    # 单一验证目标拒绝 WARP 出口 IP/UA 不能误判为节点不通触发回滚。
+    if ! save_ip_http_any "$port" "$err_file" \
+            "https://example.com/" "https://example.net/"; then
+        SAVE_IP_PROBE_ERROR="客户端等价验证失败 (domain): 全部目标连接失败: $(tail -n 1 "$err_file" 2>/dev/null)"
+        echo "$SAVE_IP_PROBE_ERROR" >&2
+        rm -f "$err_file"; return 1
+    fi
+    if ! save_ip_http_any "$port" "$err_file" \
+            "https://1.1.1.1/cdn-cgi/trace" "https://1.0.0.1/cdn-cgi/trace"; then
+        SAVE_IP_PROBE_ERROR="客户端等价验证失败 (ip): 全部目标连接失败: $(tail -n 1 "$err_file" 2>/dev/null)"
+        echo "$SAVE_IP_PROBE_ERROR" >&2
+        rm -f "$err_file"; return 1
+    fi
+    if ! save_ip_probe_download "$port" "$err_file"; then
+        SAVE_IP_PROBE_ERROR="客户端等价验证失败 (download): 全部目标连接失败: $(tail -n 1 "$err_file" 2>/dev/null)"
+        echo "$SAVE_IP_PROBE_ERROR" >&2
+        rm -f "$err_file"; return 1
+    fi
     rm -f "$err_file"
     if ! save_ip_probe_udp_dns "$port"; then
         echo "$SAVE_IP_PROBE_ERROR" >&2
@@ -2234,19 +2294,24 @@ elif atyp == 4:
     relay = (socket.inet_ntop(socket.AF_INET6, resp[4:20]), struct.unpack(">H", resp[20:22])[0])
 else:
     sys.exit(1)
-# DNS 查询 example.com A, 目标 1.1.1.1:53
+# DNS 查询 example.com A, 目标 1.1.1.1:53, 失败换 8.8.8.8:53 (单目标不可靠)
 qname = b"".join(bytes([len(x)]) + x.encode() for x in "example.com".split(".")) + b"\x00"
 dns = struct.pack(">HHHHHH", 0x4e59, 0x0100, 1, 0, 0, 0) + qname + struct.pack(">HH", 1, 1)
-pkt = b"\x00\x00\x00\x01" + socket.inet_aton("1.1.1.1") + struct.pack(">H", 53) + dns
-u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-u.settimeout(5)
-u.sendto(pkt, relay)
-data, _ = u.recvfrom(2048)
-# SOCKS UDP 头 10 字节 + DNS 头: 校验 ID 与回答数
-if len(data) < 22 or data[10:12] != b"\x4e\x59":
-    sys.exit(1)
-ancount = struct.unpack(">H", data[16:18])[0]
-sys.exit(0 if ancount > 0 else 1)
+for target in ("1.1.1.1", "8.8.8.8"):
+    pkt = b"\x00\x00\x00\x01" + socket.inet_aton(target) + struct.pack(">H", 53) + dns
+    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    u.settimeout(4)
+    try:
+        u.sendto(pkt, relay)
+        data, _ = u.recvfrom(2048)
+    except OSError:
+        continue
+    # SOCKS UDP 头 10 字节 + DNS 头: 校验 ID 与回答数
+    if len(data) >= 22 and data[10:12] == b"\x4e\x59":
+        ancount = struct.unpack(">H", data[16:18])[0]
+        if ancount > 0:
+            sys.exit(0)
+sys.exit(1)
 PYEOF
     if [ $? -ne 0 ]; then
         SAVE_IP_PROBE_ERROR="客户端等价验证失败 (udp-dns): 经节点 UDP DNS 查询无响应"
