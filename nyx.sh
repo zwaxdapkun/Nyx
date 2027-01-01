@@ -25,8 +25,8 @@ export PATH=$PATH:/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin
 # ------------------------------------------------------------------------------
 # 版本与仓库元数据（每次迭代升级仅需递增 NYX_VERSION 与 NYX_BUILD_DATE）
 # ------------------------------------------------------------------------------
-NYX_VERSION="1.0.8"
-NYX_BUILD_DATE="2026-12-25"
+NYX_VERSION="1.1.0"
+NYX_BUILD_DATE="2027-01-01"
 NYX_CHANNEL="stable"
 REPO_RAW_URL="https://raw.githubusercontent.com/zwaxdapkun/Nyx/main/nyx.sh"
 
@@ -4712,6 +4712,13 @@ interactive_wizard() {
         PROTOCOLS="${PROTOCOLS:-A}"
         apply_protocol_selection "$PROTOCOLS" || apply_protocol_selection "A"
         CERT_MODE="${CERT_MODE:-self}"
+        PREFER_443="${PREFER_443:-0}"
+        KEEP_CREDS="${KEEP_CREDS:-1}"
+        # SUB_PORT 硬错误先于提问校验: 冲突直接中止, 不让用户白答自有域名问题
+        if ! validate_sub_port_early; then
+            echo -e "\n${RED}订阅端口指定有误, 已中止部署 (未改动现有节点配置)。请按上方原因调整 SUB_PORT 后重试。${NC}"
+            return 1
+        fi
         # 自有域名伪装: REALITY_DOMAIN 预设优先; 未设且交互终端时开头只问一次,
         # 无人值守不阻塞 (默认关, KEEP_CREDS 沿用已保存域名在部署期解析)
         if [ -z "$REALITY_DOMAIN" ] && [ "$AUTO_MODE" = "1" ] && [ -t 0 ] \
@@ -4824,7 +4831,7 @@ interactive_wizard() {
 
     warn_modern_protocols
 
-    # 3. 证书模式 & 智能伪装域名优选
+    # 3. 证书模式与伪装域名优选
     echo -e "\n${BRAND}${BOLD}[步骤 3/5]${NC} ${BOLD}证书与伪装域名配置${NC}"
     CERT_MODE="self"
     if [ $((P_HY2 + P_TUIC + P_ANYTLS)) -gt 0 ]; then
@@ -4994,7 +5001,7 @@ interactive_wizard() {
 deploy_all() {
     local had_existing_creds=0
     [ -f "${CONF_DIR}/creds.env" ] && had_existing_creds=1
-    interactive_wizard
+    interactive_wizard || return 1
 
     # SUB_PORT 互斥校验先行: 冲突在停旧服务/改配置之前报错中止, 现有节点不受影响
     if ! validate_sub_port_early; then

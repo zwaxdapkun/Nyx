@@ -74,5 +74,11 @@ vline=$(grep -n "validate_sub_port_early" nyx.sh | tail -n 1 | cut -d: -f1)
 sline=$(grep -n "stop_all_services" nyx.sh | tail -n 1 | cut -d: -f1)
 [ "$vline" -lt "$sline" ] && ok "校验在停旧服务之前" || bad "校验在停旧服务之前 (v=$vline s=$sline)"
 
+# 校验顺序: AUTO 路径 SUB_PORT 校验须在自有域名提问之前
+wline=$(grep -n "validate_sub_port_early" nyx.sh | sed -n '2p' | cut -d: -f1)
+pline=$(grep -n "是否启用自有域名伪装" nyx.sh | head -n 1 | cut -d: -f1)
+[ -n "$wline" ] && [ "$wline" -lt "$pline" ] && ok "SUB_PORT 校验在自有域名提问之前" || bad "SUB_PORT 校验在自有域名提问之前 (w=$wline p=$pline)"
+grep -q "interactive_wizard || return 1" nyx.sh && ok "向导校验失败中止部署" || bad "向导校验失败中止部署"
+
 echo "convenience: PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" -eq 0 ]
