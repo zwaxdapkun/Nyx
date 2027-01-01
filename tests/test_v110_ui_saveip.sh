@@ -170,3 +170,7 @@ case "$probe_err" in (*trace*失败*) ok "probe failure reason on stderr";; (*) 
 
 echo "ui_saveip: PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" -eq 0 ]
+
+# 出口验证失败必须自动回滚, 不留未经验证的全局出站
+grep -q "WARP 出口验证失败" nyx.sh && ok "probe fail auto-rollback message" || bad "probe fail auto-rollback message"
+grep -q "验证失败即回滚" nyx.sh && ok "probe fail rollback logic" || bad "probe fail rollback logic"

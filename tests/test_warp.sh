@@ -24,11 +24,12 @@ WARP_UNLOCK="0"; eq "$(resolve_warp_unlock)" "0" "explicit wins over saved"
 WARP_UNLOCK=""
 
 echo "[warp_parse_reg]"
-FIXTURE='{"config":{"client_id":"AQID","interface":{"addresses":{"v4":"172.16.0.2","v6":"2606:4700:110:1234::1"}},"peers":[{"public_key":"PUBKEY=","endpoint":{"host":"engage.cloudflareclient.com","v4":"162.159.192.1"}}]}}'
+FIXTURE='{"config":{"client_id":"AQID","interface":{"addresses":{"v4":"172.16.0.2","v6":"2606:4700:110:1234::1"}},"peers":[{"public_key":"PUBKEY=","endpoint":{"host":"engage.cloudflareclient.com:2408","v4":"162.159.192.1:2408"}}]}}'
 PARSED=$(echo "$FIXTURE" | warp_parse_reg) && ok "parse ok" || bad "parse ok"
 echo "$PARSED" | grep -q '^WARP_PEER_PUB=PUBKEY=$' && ok "peer pub" || bad "peer pub"
 echo "$PARSED" | grep -q '^WARP_ADDR_V4=172.16.0.2$' && ok "addr v4" || bad "addr v4"
 echo "$PARSED" | grep -q '^WARP_RESERVED=1,2,3$' && ok "reserved bytes" || bad "reserved bytes"
+echo "$PARSED" | grep -q '^WARP_ENDPOINT_HOST=engage.cloudflareclient.com$' && ok "endpoint host port stripped" || bad "endpoint host port stripped"
 echo '{"config":{}}' | warp_parse_reg >/dev/null 2>&1 && bad "incomplete rejected" || ok "incomplete rejected"
 echo 'not json' | warp_parse_reg >/dev/null 2>&1 && bad "garbage rejected" || ok "garbage rejected"
 
