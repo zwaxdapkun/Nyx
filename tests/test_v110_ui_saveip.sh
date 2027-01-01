@@ -206,7 +206,7 @@ eq "$(warp_pick_endpoint engage.cloudflareclient.com)" "162.159.192.1 10 200" "p
 ping() { echo "rtt min/avg/max/mdev = 99/100/101/1 ms"; }
 warp_pick_endpoint engage.cloudflareclient.com >/dev/null && bad "no pick when not clearly better" || ok "no pick when not clearly better"
 ping() { case "$*" in *162.159.193.1*) echo "rtt min/avg/max/mdev = 9/10/11/1 ms";; *) return 1;; esac; }
-eq "$(warp_pick_endpoint engage.cloudflareclient.com)" "162.159.193.1 10 timeout" "pick when hostname ping fails"
+eq "$(warp_pick_endpoint engage.cloudflareclient.com)" "162.159.193.1 10 超时" "pick when hostname ping fails"
 unset -f ping
 # apply on with picked endpoint IP + domain_resolver; off restores prev address
 cat > "$WORK_DIR/singbox.json" <<'EOF2'

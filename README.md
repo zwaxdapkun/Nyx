@@ -91,6 +91,9 @@ AUTO_MODE=1 PROTOCOLS="A" SNI="auto" PREFER_443=1 bash <(curl -fsSL https://raw.
 > [!WARNING]
 > 为避免配置参数经明文 HTTP 长期暴露在公网，建议优先在 SSH 终端运行 **`nyx qr`** 直接扫码导入单节点；若使用在线订阅导入，导入完毕后请立即执行 **`nyx sub-off`** 关闭订阅端口。
 
+> [!IMPORTANT]
+> **手动校验下载（可选但推荐）**：从 GitHub Release 下载 `nyx.sh` 与 `SHA256SUMS` 到同一目录后运行 `sha256sum -c SHA256SUMS`，两行均显示 `OK` 再执行。`nyx self-update` 已自动做同样的校验。
+
 ---
 
 ## 📦 预设方案与协议矩阵
@@ -185,6 +188,7 @@ nyx uninstall      # 卸载并按台账回滚规则, 输出三段式清理报告
 | `WARP_EXTRA_DOMAINS` | `example.com,foo.bar` | 空（沿用已保存） | 在基础清单外追加走 WARP 的域名后缀；`none` 清空，持久保存 |
 | `WARP_DIRECT_DOMAINS` | `example.com` | 空（沿用已保存） | 直连例外域名后缀，优先级最高；`none` 清空，持久保存 |
 | `SUB_HTTPS` | `1` / `0` | `0` | IP 证书加密订阅开关（需 80 端口可达；失败降级 HTTP 并警告） |
+| `SUB_PORT` | `8443` 等端口号 | 空（随机分配，沿用已保存） | 指定订阅端口，与 `SUB_HTTPS` 可组合；与 Reality 443 等已占用端口冲突时明确报错中止，不自动换端口。NAT 模式与 `NAT_SUB_PORT` 同义，双设须一致 |
 | `REALITY_DOMAIN` | `node.example.com` / `none` | 空（关） | Reality 自有域名伪装：域名须已解析到本机（仅 DNS，不要开 CDN 代理），证书与本机静态站全自动；任一步失败回退借用 SNI，`none` 关闭 |
 | `KEEP_CREDS` | `1` / `0` | `1` | 重跑部署时是否保留历史端口、密钥与随机填充方案 |
 
@@ -379,6 +383,8 @@ sysctl 参数按快照还原、Nyx 目录。保留并在报告明示：系统依
 ---
 
 ## 📋 版本迭代记录
+
+发布节奏：大版本（x.y.0）加功能；小版本（x.y.z）只修严重问题，不加新功能。没有多平台实机抽查不发版。
 
 ### `v1.0.8` (2026-12-25)
 * 🛠️ **自更新原子替换（严重问题修复）**：`nyx self-update` 成功提示后出现函数碎片报错，根因为原地覆盖正在运行的脚本自身。现改为同目录临时文件原子重命名替换，成功后立即退出并提示重新运行 `nyx`；`install_self_cli` 的复制与下载路径一并改为原子替换，并新增模拟自更新替换自身的回归测试。v1.0 冻结后仅修此严重问题，不加新功能。

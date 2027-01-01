@@ -56,6 +56,8 @@ bash tests/test_v110_reality_own.sh || fail=1
 echo "== v1.1.0 ui + save-ip =="
 bash tests/test_v110_ui_saveip.sh || fail=1
 
+echo "== v1.1.0 convenience batch ==="
+bash tests/test_v110_convenience.sh || fail=1
 echo "== wording audit ==="
 bash tests/test_wording.sh || fail=1
 
