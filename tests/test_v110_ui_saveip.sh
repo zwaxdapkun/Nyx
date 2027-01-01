@@ -138,5 +138,35 @@ grep -qF '12.${NC} 检查版本' nyx.sh && ok "menu label 12 self-update" || bad
 if grep -qE "16\..{0,4}出口救援|12\..{0,4}彻底卸载" nyx.sh; then bad "no stale menu numbers"; else ok "no stale menu numbers"; fi
 grep -q "save-ip \[--off\]" nyx.sh && ok "usage line" || bad "usage line"
 
+echo "[probe via main instance: inbound inject/remove, failure reason]"
+# 探针不得另起临时 sing-box 实例 (与主服务同 WARP 身份抢占端点)
+if grep -q 'sing-box" run -c' nyx.sh; then bad "no second sing-box instance for probe"; else ok "no second sing-box instance for probe"; fi
+probe_port=$(save_ip_free_port)
+case "$probe_port" in (*[!0-9]*|"") bad "free port numeric";; (*) ok "free port numeric";; esac
+cp "$WORK_DIR/orig.json" "$WORK_DIR/singbox.json"
+nyx_setting_set "SAVE_IP_PREV_WARP" "0"
+save_ip_apply_config on "$probe_port" && ok "apply on with probe port" || bad "apply on with probe port"
+python3 - "$WORK_DIR/singbox.json" "$probe_port" <<'PYEOF' && ok "probe inbound loopback + rule first" || bad "probe inbound fields"
+import json, sys
+cfg = json.load(open(sys.argv[1])); port = int(sys.argv[2])
+ib = [i for i in cfg["inbounds"] if i.get("tag") == "nyx-saveip-probe"]
+assert len(ib) == 1 and ib[0]["type"] == "socks"
+assert ib[0]["listen"] == "127.0.0.1" and ib[0]["listen_port"] == port
+assert cfg["route"]["rules"][0] == {"inbound": ["nyx-saveip-probe"], "outbound": "warp-out"}
+assert cfg["route"]["final"] == "warp-out"
+PYEOF
+save_ip_remove_probe && ok "remove probe" || bad "remove probe"
+python3 - "$WORK_DIR/singbox.json" <<'PYEOF' && ok "probe inbound+rule gone, warp kept" || bad "probe removal fields"
+import json, sys
+cfg = json.load(open(sys.argv[1]))
+assert not [i for i in cfg.get("inbounds", []) if i.get("tag") == "nyx-saveip-probe"]
+assert not [r for r in cfg["route"].get("rules", []) if "nyx-saveip-probe" in (r.get("inbound") or [])]
+assert cfg["route"]["final"] == "warp-out"
+assert any(e["tag"] == "warp-out" for e in cfg["endpoints"])
+PYEOF
+# 探针失败须经 stderr 明示原因 (命令替换子 shell 中全局变量传不回)
+probe_err=$(save_ip_probe_warp "$probe_port" 2>&1 >/dev/null) && bad "probe closed port fails" || ok "probe closed port fails"
+case "$probe_err" in (*trace*失败*) ok "probe failure reason on stderr";; (*) bad "probe failure reason on stderr ($probe_err)";; esac
+
 echo "ui_saveip: PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" -eq 0 ]
