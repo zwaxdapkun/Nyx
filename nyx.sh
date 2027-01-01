@@ -2163,7 +2163,10 @@ save_ip_probe_warp() {
     local tmpdir port pid out tries=0
     tmpdir=$(mktemp -d) || return 1
     port=$(python3 -c "import random; print(random.randint(20000, 55000))" 2>/dev/null || echo 18080)
-    WARP_PROBE_PORT="$port" python3 - > "${tmpdir}/probe.json" <<'PYEOF' || { rm -rf "$tmpdir"; return 1; }
+    WARP_PROBE_PORT="$port" WARP_PRIVATE_KEY="${WARP_PRIVATE_KEY:-}" WARP_PEER_PUB="${WARP_PEER_PUB:-}" \
+    WARP_ENDPOINT_HOST="${WARP_ENDPOINT_HOST:-}" WARP_ENDPOINT_PORT="${WARP_ENDPOINT_PORT:-}" \
+    WARP_ADDR_V4="${WARP_ADDR_V4:-}" WARP_ADDR_V6="${WARP_ADDR_V6:-}" WARP_RESERVED="${WARP_RESERVED:-}" \
+    python3 - > "${tmpdir}/probe.json" <<'PYEOF' || { rm -rf "$tmpdir"; return 1; }
 import json, os
 addrs = [os.environ["WARP_ADDR_V4"] + "/32"]
 if os.environ.get("WARP_ADDR_V6"):
@@ -2218,11 +2221,16 @@ save_ip_apply_config() {
     [ -f "$cfg_file" ] || return 1
     local prev_warp
     prev_warp=$(nyx_setting_get "SAVE_IP_PREV_WARP")
+    local err_file rc=0
+    err_file=$(mktemp) || return 1
     SAVE_IP_MODE="$mode" SAVE_IP_PREV_WARP_VAL="${prev_warp:-0}" \
+    WARP_PRIVATE_KEY="${WARP_PRIVATE_KEY:-}" WARP_PEER_PUB="${WARP_PEER_PUB:-}" \
+    WARP_ENDPOINT_HOST="${WARP_ENDPOINT_HOST:-}" WARP_ENDPOINT_PORT="${WARP_ENDPOINT_PORT:-}" \
+    WARP_ADDR_V4="${WARP_ADDR_V4:-}" WARP_ADDR_V6="${WARP_ADDR_V6:-}" WARP_RESERVED="${WARP_RESERVED:-}" \
     WARP_DOMAINS_SAVED="$(nyx_setting_get WARP_BASE_DOMAINS)" \
     WARP_EXTRA_SAVED="$(nyx_setting_get WARP_EXTRA_DOMAINS)" \
     WARP_DIRECT_SAVED="$(nyx_setting_get WARP_DIRECT_DOMAINS)" \
-    python3 - "$cfg_file" <<'PYEOF'
+    python3 - "$cfg_file" 2>"$err_file" <<'PYEOF' || rc=$?
 import json, os, sys
 path = sys.argv[1]
 cfg = json.load(open(path, encoding="utf-8"))
@@ -2236,7 +2244,9 @@ def split_list(raw):
 
 if mode == "on":
     if not has_warp:
-        if not os.environ.get("WARP_PRIVATE_KEY"):
+        if not os.environ.get("WARP_PRIVATE_KEY") or not os.environ.get("WARP_ADDR_V4") \
+                or not os.environ.get("WARP_PEER_PUB"):
+            print("WARP 账户信息不完整 (私钥/地址/对端公钥缺失), 无法注入 warp-out 端点", file=sys.stderr)
             sys.exit(1)
         addrs = [os.environ["WARP_ADDR_V4"] + "/32"]
         if os.environ.get("WARP_ADDR_V6"):
@@ -2280,13 +2290,28 @@ with open(tmp, "w", encoding="utf-8") as f:
 os.chmod(tmp, 0o600)
 os.replace(tmp, path)
 PYEOF
+    if [ $rc -ne 0 ]; then
+        SAVE_IP_LAST_ERROR="配置生成失败: $(tail -n 1 "$err_file" 2>/dev/null)"
+        [ -n "${SAVE_IP_LAST_ERROR#配置生成失败: }" ] || SAVE_IP_LAST_ERROR="配置生成失败 (python 退出码 ${rc})"
+        rm -f "$err_file"
+        return 1
+    fi
+    rm -f "$err_file"
+    return 0
 }
 
 # 重启 sing-box 并确认 active; 无 systemd 时明示需手动重启, 返回 0
 save_ip_restart_singbox() {
     if has_systemd && systemctl list-unit-files 2>/dev/null | grep -q "^nyx-singbox\\.service"; then
-        systemctl restart nyx-singbox.service >/dev/null 2>&1 || return 1
-        systemctl is-active --quiet nyx-singbox.service || return 1
+        local out
+        if ! out=$(systemctl restart nyx-singbox.service 2>&1); then
+            SAVE_IP_LAST_ERROR="sing-box 服务重启失败: $(printf '%s' "$out" | tail -n 1)"
+            return 1
+        fi
+        if ! systemctl is-active --quiet nyx-singbox.service; then
+            SAVE_IP_LAST_ERROR="sing-box 重启后未处于 active 状态 (可 journalctl -u nyx-singbox 查看原因)"
+            return 1
+        fi
     else
         echo -e "  ${YELLOW}提示：未检测到 systemd 服务, 请手动重启 sing-box 使配置生效。${NC}"
     fi
@@ -2310,13 +2335,14 @@ cmd_save_ip() {
             panel_bottom; return 0
         fi
         cp -f "${WORK_DIR}/singbox.json" "${WORK_DIR}/singbox.json.bak-saveip" 2>/dev/null || true
+        SAVE_IP_LAST_ERROR=""
         if save_ip_apply_config off && save_ip_restart_singbox; then
             nyx_setting_set "SAVE_IP_ENABLED" "0"
             panel_row "${GREEN}已恢复原出站策略${NC}（$( [ "$(nyx_setting_get SAVE_IP_PREV_WARP)" = "1" ] && echo "WARP 域名分流" || echo "全部直连")）。"
         else
             cp -f "${WORK_DIR}/singbox.json.bak-saveip" "${WORK_DIR}/singbox.json" 2>/dev/null || true
             save_ip_restart_singbox || true
-            echo -e "  ${RED}恢复失败, 已回滚到操作前配置。${NC}"
+            echo -e "  ${RED}恢复失败 (${SAVE_IP_LAST_ERROR:-未知原因}), 已回滚到操作前配置。${NC}"
             panel_bottom; return 1
         fi
         panel_bottom; return 0
@@ -2347,10 +2373,12 @@ EOF
         panel_bottom; return 1
     fi
     cp -f "${WORK_DIR}/singbox.json" "${WORK_DIR}/singbox.json.bak-saveip" 2>/dev/null || true
+    SAVE_IP_LAST_ERROR=""
     if ! save_ip_apply_config on || ! save_ip_restart_singbox; then
+        local fail_reason="${SAVE_IP_LAST_ERROR:-未知原因}"
         cp -f "${WORK_DIR}/singbox.json.bak-saveip" "${WORK_DIR}/singbox.json" 2>/dev/null || true
         save_ip_restart_singbox || true
-        echo -e "  ${RED}启用失败, 已回滚到操作前配置。${NC}"
+        echo -e "  ${RED}启用失败 (${fail_reason}), 已回滚到操作前配置。${NC}"
         panel_bottom; return 1
     fi
     nyx_setting_set "SAVE_IP_ENABLED" "1"
@@ -6091,13 +6119,13 @@ show_management_menu() {
             echo ""
             echo -e "  ${BRAND}◆ 协议与网络${NC}"
             echo -e "   ${YELLOW} 7.${NC} ${CYAN}伪装域名 (SNI) 优选与热更换${NC}   ${YELLOW} 8.${NC} 切换出站优先级 (v4/v6)"
-            echo -e "   ${YELLOW} 9.${NC} 重新选择协议与配置 (保留凭证)  ${YELLOW}16.${NC} 出口救援 (nyx save-ip)"
+            echo -e "   ${YELLOW} 9.${NC} 重新选择协议与配置 (保留凭证)  ${YELLOW}10.${NC} 出口救援 (nyx save-ip)"
             echo ""
             echo -e "  ${BRAND}◆ 系统维护${NC}"
-            echo -e "  ${YELLOW}10.${NC} 更新核心 (Sing-box / Argo)   ${YELLOW}11.${NC} 检查版本与在线自更新 Nyx"
+            echo -e "  ${YELLOW}11.${NC} 更新核心 (Sing-box / Argo)   ${YELLOW}12.${NC} 检查版本与在线自更新 Nyx"
             echo -e "  ${YELLOW}13.${NC} 备份配置 (nyx backup)        ${YELLOW}14.${NC} 从备份恢复配置 (nyx restore)"
             echo -e "  ${YELLOW}15.${NC} 只读诊断 (nyx doctor)"
-            echo -e "  ${RED}12.${NC} 彻底卸载并回滚规则（含清理报告）        ${DIM}0. 退出面板${NC}"
+            echo -e "  ${RED}16.${NC} 彻底卸载并回滚规则（含清理报告）        ${DIM}0. 退出面板${NC}"
         else
             # 窄终端单列, 避免双列折行乱版
             echo -e "  ${BRAND}◆ 核心运维${NC}"
@@ -6111,14 +6139,14 @@ show_management_menu() {
             echo -e "   ${YELLOW} 7.${NC} ${CYAN}伪装域名 (SNI) 优选与热更换${NC}"
             echo -e "   ${YELLOW} 8.${NC} 切换出站优先级 (v4/v6)"
             echo -e "   ${YELLOW} 9.${NC} 重新选择协议与配置 (保留凭证)"
-            echo -e "  ${YELLOW}16.${NC} 出口救援 (nyx save-ip)"
+            echo -e "  ${YELLOW}10.${NC} 出口救援 (nyx save-ip)"
             echo -e "  ${BRAND}◆ 系统维护${NC}"
-            echo -e "  ${YELLOW}10.${NC} 更新核心 (Sing-box / Argo)"
-            echo -e "  ${YELLOW}11.${NC} 检查版本与在线自更新 Nyx"
+            echo -e "  ${YELLOW}11.${NC} 更新核心 (Sing-box / Argo)"
+            echo -e "  ${YELLOW}12.${NC} 检查版本与在线自更新 Nyx"
             echo -e "  ${YELLOW}13.${NC} 备份配置 (nyx backup)"
             echo -e "  ${YELLOW}14.${NC} 从备份恢复配置 (nyx restore)"
             echo -e "  ${YELLOW}15.${NC} 只读诊断 (nyx doctor)"
-            echo -e "  ${RED}12.${NC} 彻底卸载并回滚规则（含清理报告）"
+            echo -e "  ${RED}16.${NC} 彻底卸载并回滚规则（含清理报告）"
             echo -e "   ${DIM}0. 退出面板${NC}"
         fi
         print_divider
@@ -6136,8 +6164,17 @@ show_management_menu() {
             7) cmd_sni_tool ;;
             8) cmd_switch_outbound ;;
             9) deploy_all ;;
-            10) cmd_update_core ;;
-            11)
+            10)
+                if [ "$(nyx_setting_get SAVE_IP_ENABLED)" = "1" ]; then
+                    local saveip_off=""
+                    prompt_read "save-ip 已启用, 是否恢复原出站策略? [y/N]: " saveip_off
+                    [[ "${saveip_off:-N}" =~ ^[Yy]$ ]] && cmd_save_ip --off || cmd_save_ip
+                else
+                    cmd_save_ip
+                fi
+                ;;
+            11) cmd_update_core ;;
+            12)
                 cmd_version
                 echo ""
                 local do_upd=""
@@ -6152,15 +6189,6 @@ show_management_menu() {
                 ;;
             15) cmd_doctor ;;
             16)
-                if [ "$(nyx_setting_get SAVE_IP_ENABLED)" = "1" ]; then
-                    local saveip_off=""
-                    prompt_read "save-ip 已启用, 是否恢复原出站策略? [y/N]: " saveip_off
-                    [[ "${saveip_off:-N}" =~ ^[Yy]$ ]] && cmd_save_ip --off || cmd_save_ip
-                else
-                    cmd_save_ip
-                fi
-                ;;
-            12)
                 local confirm=""
                 prompt_read "确认彻底卸载并清理所有配置与防火墙规则? [y/N]: " confirm
                 [[ "${confirm:-N}" =~ ^[Yy]$ ]] && cmd_uninstall
