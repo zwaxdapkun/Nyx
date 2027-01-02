@@ -1455,8 +1455,8 @@ if os.path.isfile(nodes_path):
     with open(nodes_path, "w", encoding="utf-8") as f:
         f.writelines(new_lines)
 
-# 双 YAML 全链路同步热更新 (clash.yaml + clash-legacy.yaml)
-for yname in ("clash.yaml", "clash-legacy.yaml"):
+# YAML 全链路同步热更新 (clash.yaml + clash-legacy.yaml + clash-naive.yaml)
+for yname in ("clash.yaml", "clash-legacy.yaml", "clash-naive.yaml"):
     ypath = os.path.join(work_dir, yname)
     if os.path.isfile(ypath):
         with open(ypath, "r", encoding="utf-8") as f:
@@ -1495,7 +1495,7 @@ PYEOF
     local sub_token
     sub_token=$(grep "^SUB_TOKEN=" "${CONF_DIR}/creds.env" 2>/dev/null | tail -n 1 | cut -d= -f2)
     if [ -n "$sub_token" ] && [ -d "${WEB_ROOT}/${sub_token}" ]; then
-        for fname in nodes.txt sub.txt clash.yaml clash-legacy.yaml surge.conf; do
+        for fname in nodes.txt sub.txt clash.yaml clash-legacy.yaml clash-naive.yaml surge.conf; do
             [ -f "${WORK_DIR}/${fname}" ] && cp -f "${WORK_DIR}/${fname}" "${WEB_ROOT}/${sub_token}/" 2>/dev/null || true
         done
     fi
@@ -3722,7 +3722,7 @@ setup_naive_domain() {
     nyx_setting_set "NAIVE_CERT_PATH" "$crt"
     audit_log "naive enabled"
     echo -e "  ${GREEN}NaiveProxy 已生效: ${domain} (TCP HTTP/2 over TLS, 随机高位端口与 Reality 共存)。${NC}"
-    echo -e "  ${DIM}客户端边界: Mihomo 内核 >=v1.19.36 / Shadowrocket >=2.2.79; 旧内核请用 clash-legacy.yaml (不含 Naive); Surge 不支持 Naive; Clash Verge Rev 当前捆绑内核尚不支持, 需等其升核。UDP 经 UoT 转发。${NC}"
+    echo -e "  ${DIM}客户端边界: Mihomo 内核 >=v1.19.36 / Shadowrocket >=2.2.79; Naive 节点只进独立订阅 clash-naive.yaml, 主订阅 clash.yaml 不含 Naive, 现有客户端订阅不受影响; Surge 不支持 Naive; Clash Verge Rev 当前捆绑内核尚不支持, 需等其升核。UDP 经 UoT 转发。${NC}"
     return 0
 }
 
@@ -3851,6 +3851,7 @@ def make_handler(root_dir, token):
         f"/{token}/sub.txt": ("sub.txt", "text/plain; charset=utf-8"),
         f"/{token}/clash.yaml": ("clash.yaml", "text/yaml; charset=utf-8"),
         f"/{token}/clash-legacy.yaml": ("clash-legacy.yaml", "text/yaml; charset=utf-8"),
+        f"/{token}/clash-naive.yaml": ("clash-naive.yaml", "text/yaml; charset=utf-8"),
         f"/{token}/surge.conf": ("surge.conf", "text/plain; charset=utf-8"),
         f"/{token}/nodes.txt": ("nodes.txt", "text/plain; charset=utf-8"),
     }
@@ -5114,7 +5115,7 @@ warn_modern_protocols() {
         echo -e "  ${DIM}NaiveProxy 必须有自有域名与正式证书, 走随机高位端口 (443 留给 Reality)。${NC}"
         echo -e "  ${CYAN}· Mihomo 内核 >=v1.19.36 / Shadowrocket >=2.2.79 可用; UDP 经 UoT 转发${NC}"
         echo -e "  ${CYAN}· Surge 不支持 Naive; Clash Verge Rev 当前捆绑内核尚不支持, 需等其升核${NC}"
-        echo -e "  ${GREEN}✔ Naive 节点只进现代版 clash.yaml, clash-legacy.yaml 自动剔除供旧内核导入。${NC}"
+        echo -e "  ${GREEN}✔ Naive 节点只进独立订阅 clash-naive.yaml, 主订阅 clash.yaml 不含 Naive, 现有客户端订阅零影响。${NC}"
     fi
     if [ $((P_ANYTLS + P_MIERU + P_SUDOKU)) -gt 0 ]; then
         echo -e "\n${YELLOW}▲ 客户端版本兼容提示：${NC}"
@@ -6376,6 +6377,8 @@ modern_blocks = []
 modern_names = []
 legacy_blocks = []
 legacy_names = []
+naive_blocks = []
+naive_names = []
 
 def add_proxy(name, block_modern, is_legacy=True, block_legacy=None):
     modern_names.append(name)
@@ -6498,8 +6501,9 @@ if direct_host:
         add_proxy(pn, blk, is_legacy=True)
 
 if flag("NAIVE_ACTIVE"):
-    # server 必须为域名 (证书校验与 SNI 靠它); 只进现代订阅, legacy 剔除
-    # (旧 Mihomo 内核遇未知 type 可能整份订阅加载失败, 按最坏处理)
+    # server 必须为域名 (证书校验与 SNI 靠它); 只进独立订阅 clash-naive.yaml,
+    # 不进主订阅 clash.yaml: 旧内核遇未知 type 整份订阅校验失败 (实机证实),
+    # 启用 Naive 不得破坏现有客户端订阅
     pn = f"{node_tag}-Naive"
     naive_dom = e["NAIVE_RESOLVED_DOMAIN"]
     nodes.append(
@@ -6510,7 +6514,8 @@ if flag("NAIVE_ACTIVE"):
         f"username: \"{e['naive_user']}\"", f"password: \"{e['pass_naive']}\"",
         "protocol: https", "udp: true", "udp-over-tcp: true", "udp-over-tcp-version: 2",
         f"sni: {naive_dom}", "skip-cert-verify: false")
-    add_proxy(pn, blk, is_legacy=False)
+    naive_names.append(pn)
+    naive_blocks.append(blk)
 
 if flag("P_SNELL") and flag("snell_ok"):
     if e.get("VPS_MODE") != "2" and server_ip:
@@ -6664,6 +6669,13 @@ with open(f"{work_dir}/extra_lines.txt", "w", encoding="utf-8") as f:
 with open(f"{work_dir}/clash.yaml", "w", encoding="utf-8") as f:
     f.write(build_clash_yaml(modern_blocks, modern_names))
 
+naive_path = f"{work_dir}/clash-naive.yaml"
+if naive_names:
+    with open(naive_path, "w", encoding="utf-8") as f:
+        f.write(build_clash_yaml(modern_blocks + naive_blocks, modern_names + naive_names))
+elif os.path.exists(naive_path):
+    os.remove(naive_path)
+
 legacy_path = f"{work_dir}/clash-legacy.yaml"
 if legacy_names:
     with open(legacy_path, "w", encoding="utf-8") as f:
@@ -6681,7 +6693,7 @@ PYEOF
     sub_token=$(get_or_create_sub_token)
     rm -rf "$WEB_ROOT"
     mkdir -p "${WEB_ROOT}/${sub_token}"
-    for fname in nodes.txt sub.txt clash.yaml clash-legacy.yaml surge.conf; do
+    for fname in nodes.txt sub.txt clash.yaml clash-legacy.yaml clash-naive.yaml surge.conf; do
         [ -f "${WORK_DIR}/${fname}" ] && cp -f "${WORK_DIR}/${fname}" "${WEB_ROOT}/${sub_token}/" 2>/dev/null || true
     done
 
@@ -6717,6 +6729,7 @@ PYEOF
     local sub_url="${scheme}://${sub_host}:${sub_port}/${sub_token}/sub.txt"
     local clash_url="${scheme}://${sub_host}:${sub_port}/${sub_token}/clash.yaml"
     local clash_legacy_url="${scheme}://${sub_host}:${sub_port}/${sub_token}/clash-legacy.yaml"
+    local clash_naive_url="${scheme}://${sub_host}:${sub_port}/${sub_token}/clash-naive.yaml"
     # 一键导入 URL 的 query 内 IPv6 方括号需百分号编码, 部分客户端不接受裸括号
     local clash_import_url="$clash_url"
     case "$sub_host" in
@@ -6755,10 +6768,18 @@ ${clash_legacy_url}"
     local naive_block=""
     if [ "${NAIVE_ACTIVE:-0}" = "1" ]; then
         naive_block="  - NaiveProxy : ${NAIVE_RESOLVED_DOMAIN}:${p_naive} (TCP HTTP/2, 非 443 伪装弱一截仍为真 TLS+h2; 请确认云安全组已放行 TCP ${p_naive})
-  - Naive客户端 : Mihomo 内核 >=v1.19.36 / Shadowrocket >=2.2.79; Surge 不支持; Clash Verge Rev 当前捆绑内核尚不支持。优先 clash.yaml 现代订阅导入, nodes.txt 链接兼容性有限。UDP 经 UoT 转发。
+  - Naive客户端 : Mihomo 内核 >=v1.19.36 / Shadowrocket >=2.2.79; Surge 不支持; Clash Verge Rev 当前捆绑内核尚不支持。Naive 节点在独立订阅 clash-naive.yaml (见下方链接 6), 主订阅 clash.yaml 不含 Naive, 现有客户端零影响; nodes.txt 链接兼容性有限。UDP 经 UoT 转发。
 "
     elif [ "${P_NAIVE:-0}" = "1" ] && [ -n "${NAIVE_SKIP_REASON:-}" ]; then
         naive_block="  - NaiveProxy : 已跳过 (${NAIVE_SKIP_REASON})
+"
+    fi
+
+    local naive_sub_block=""
+    if [ "${NAIVE_ACTIVE:-0}" = "1" ]; then
+        naive_sub_block="
+6. NaiveProxy 独立订阅 (含全部节点; 仅 Mihomo 内核 >=v1.19.36 等支持 naive 的客户端导入, 旧内核导入会整份校验失败):
+${clash_naive_url}
 "
     fi
 
@@ -6828,7 +6849,7 @@ clash://install-config?url=${clash_import_url}
 ${clash_url}
 
 ${legacy_block}
-
+${naive_sub_block}
 ============================ 快捷运维管理 ============================
   输入 nyx 打开中文运维面板 | 输入 nyx qr 生成节点终端二维码 | 输入 nyx sub-off 立即关停订阅
   CLI: nyx {menu|qr|sni|info|status|sub-on|sub-off|restart|update|self-update|outbound|backup [路径]|restore [--check] <文件>|doctor [--sni]|version|install|uninstall}
