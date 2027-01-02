@@ -6511,6 +6511,11 @@ if flag("NAIVE_ACTIVE"):
         f"naive+https://{url_quote(e['naive_user'], safe='')}:{url_quote(e['pass_naive'], safe='')}"
         f"@{naive_dom}:{e['p_naive']}/?padding=true#{pn}"
     )
+    # Shadowrocket 原生类型为 HTTP2, 链接 http2://base64(user:pass@host:port);
+    # naive+https 在其界面显示为 HTTPS 且 padding/uot 参数不生效, 故双链接并行
+    sr_b64 = base64.b64encode(
+        f"{e['naive_user']}:{e['pass_naive']}@{naive_dom}:{e['p_naive']}".encode()).decode()
+    nodes.append(f"http2://{sr_b64}?padding=1&uot=2&peer={naive_dom}#{pn}")
     blk = proxy_block(pn, "naive", naive_dom, e['p_naive'],
         f"username: \"{e['naive_user']}\"", f"password: \"{e['pass_naive']}\"",
         "protocol: https", "udp: true", "udp-over-tcp: true", "udp-over-tcp-version: 2",
