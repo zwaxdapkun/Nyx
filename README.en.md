@@ -263,7 +263,7 @@ nyx uninstall      # Uninstall with ledger-based rollback and a three-part clean
 
 ### NaiveProxy heterogeneous backup
 
-Off by default. The intent in one sentence: give users who already own
+Off by default. Intent: give users who already own
 a domain one more backup path that is heterogeneous to Reality, reusing
 the existing domain and certificate setup, while adding no burden for
 users without a domain. It does not replace the Reality default path
