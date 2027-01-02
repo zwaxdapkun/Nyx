@@ -9,7 +9,7 @@
 # ==============================================================================
 # 适用环境：普通 Linux VPS / NAT VPS | 常规线路优化
 # 核心特性：
-#   1. 纯单核极简按需组装（Sing-box 1.12+），提供 4 套场景方案 + 10 协议自由多选
+#   1. 纯单核极简按需组装（Sing-box 1.12+），提供 4 套场景方案 + 11 协议自由多选
 #   2. 单 Argo 隧道三路径复用（VMess-WS + VLESS-WS + Trojan-WS），全平台兜底路径
 #   3. 双 YAML 兼容订阅体系（clash.yaml 现代版 + clash-legacy.yaml 老客户端专用版）
 #   4. 反指纹 与 SNI 优选：
@@ -101,6 +101,15 @@ REALITY_OWN_ACTIVE=0                       # 部署期状态: 自有域名伪装
 REALITY_DEST_HOST=""                       # Reality handshake 目标 (默认=SNI 域名, 自有域名时=127.0.0.1)
 REALITY_DEST_PORT=443                      # Reality handshake 目标端口
 REALITY_OWN_SITE_PORT=""                   # 本机静态站端口 (仅 127.0.0.1)
+REALITY_OWN_FALLBACK_REASON=""             # 部署期状态: 自有域名伪装回退原因 (Naive 同域名同因降级合并明示)
+NAIVE="${NAIVE:-}"                         # 1=强制启用 NaiveProxy (可叠加方案 A/B/C) | 0=强制关闭 | 空=由协议选择决定
+NAIVE_DOMAIN="${NAIVE_DOMAIN:-}"           # NaiveProxy 域名 (必须有域名): 域名=用该域名, none=明确不用, 空=按优先级沿用
+NAIVE_PORT_INPUT="${NAIVE_PORT:-}"         # NaiveProxy 指定端口 (空=随机高位/沿用已保存; 拒绝 80/443)
+NAIVE_ACTIVE=0                             # 部署期状态: NaiveProxy 是否已生效 (域名/证书就绪)
+NAIVE_RESOLVED_DOMAIN=""                   # 部署期状态: NaiveProxy 生效域名
+NAIVE_CERT_PATH=""                         # 部署期状态: NaiveProxy 证书文件 (三情形解析结果)
+NAIVE_KEY_PATH=""                          # 部署期状态: NaiveProxy 私钥文件
+NAIVE_SKIP_REASON=""                       # 部署期状态: NaiveProxy 被跳过原因 (info 明示)
 ARGO_TOKEN="${ARGO_TOKEN:-}"
 ARGO_DOMAIN="${ARGO_DOMAIN:-}"
 ENABLE_ECH="${ENABLE_ECH:-}"               # 0 | 1 (默认 0，规避弱网与旧内核兼容问题)
@@ -252,7 +261,7 @@ get_github_latest_tag() {
 # 升级组件 = 改版本号 + 同步更新对应 sha256 (取自上游 Release 资产 digest)。
 # 校验失败一律中止该组件下载并明确报错, 绝不落盘未校验文件。
 # ------------------------------------------------------------------------------
-PIN_SINGBOX_VER="1.14.10"
+PIN_SINGBOX_VER="1.14.13"
 PIN_CLOUDFLARED_VER="2026.12.2"
 PIN_SNELL_VER="4.1.1"
 PIN_MIERU_VER="3.41.0"
@@ -262,10 +271,10 @@ PIN_ACME_VER="3.1.8"
 pinned_sha256() {
     # $1=组件 $2=架构标识; 输出期望 sha256, 无锁定记录时输出空
     case "$1:$2" in
-        sing-box:linux-amd64)    echo "735c69efe07748af75f29ab5cb6c75b233980cc8591cb8439b037e2d1d1d00ef" ;;
-        sing-box:linux-arm64)    echo "93eb704158172adbc85b44670a3dc547db43efd4613a99400e84fdc079de7578" ;;
-        sing-box:linux-armv7)    echo "5f33cc0f630952d4440ab578e52155c58db344dfaaae1375c91af99ae8f40f4f" ;;
-        sing-box:linux-386)      echo "39051cf7d85e3aef7014da400f612a0ead7d953250b73864cf7686a4040dacbd" ;;
+        sing-box:linux-amd64)    echo "330664c1c5e10594ca2800a92365459afff3edaf1fae23d8231704f9c136bdb6" ;;
+        sing-box:linux-arm64)    echo "7575d2f2cbf7b94a69d3d2d14e7c999eb1f26ead5b8fed0679e3170a0fe70b6b" ;;
+        sing-box:linux-armv7)    echo "9ccee188c5dd4657349b4d238c9fc343b999f1cf0684ec1281d626ccfa09a9f8" ;;
+        sing-box:linux-386)      echo "a30f328d8f746cb9929d4dff5b432b82a2b5a4577f59bbef6307b996505c2a1a" ;;
         cloudflared:linux-amd64) echo "758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2" ;;
         cloudflared:linux-arm64) echo "4dcab96c353485a9b7f3919c2762f2875560553469460c821a696b6f16e2d947" ;;
         cloudflared:linux-arm)   echo "e175a36a85d351d0eb2078bd1f7b7b1ce65330644ab85ce30849244f4eb60010" ;;
@@ -1980,6 +1989,42 @@ resolve_sub_port() {
 }
 
 
+# 所选协议计划沿用的已保存端口键 (ports.env); $1=排除键 (自身旧端口不算冲突)
+planned_saved_port_keys() {
+    local keys="" key out=""
+    [ "${P_ARGO:-0}" = "1" ] && keys="$keys ARGO_ENTRY ARGO_VL ARGO_VM ARGO_TR"
+    [ "${P_REALITY_VISION:-0}" = "1" ] && keys="$keys REALITY_VISION"
+    [ "${P_ANYTLS:-0}" = "1" ] && keys="$keys ANYTLS"
+    [ "${P_REALITY_GRPC:-0}" = "1" ] && keys="$keys REALITY_GRPC"
+    [ "${P_HY2:-0}" = "1" ] && keys="$keys HYSTERIA2"
+    [ "${P_TUIC:-0}" = "1" ] && keys="$keys TUIC"
+    [ "${P_SS:-0}" = "1" ] && keys="$keys SHADOWSOCKS"
+    [ "${P_SNELL:-0}" = "1" ] && keys="$keys SNELL"
+    [ "${P_MIERU:-0}" = "1" ] && keys="$keys MIERU"
+    [ "${P_SUDOKU:-0}" = "1" ] && keys="$keys SUDOKU"
+    [ "${P_NAIVE:-0}" = "1" ] && keys="$keys NAIVE"
+    [ $(( ${P_REALITY_VISION:-0} + ${P_REALITY_GRPC:-0} )) -gt 0 ] && keys="$keys REALITY_OWN_SITE"
+    for key in $keys; do
+        [ "$key" = "${1:-}" ] || out="$out $key"
+    done
+    echo "${out# }"
+}
+
+# $1 端口与所选协议已保存端口重合时输出占用键名 ($2=排除键), 否则返回 1
+saved_port_owner() {
+    [ -n "${1:-}" ] || return 1
+    local env_file="${CONF_DIR}/ports.env" key saved
+    [ -f "$env_file" ] || return 1
+    for key in $(planned_saved_port_keys "${2:-}"); do
+        saved=$(grep "^${key}=" "$env_file" 2>/dev/null | tail -n 1 | cut -d= -f2 | tr -d ' \r\n')
+        if [ "$1" = "$saved" ]; then
+            echo "$key"
+            return 0
+        fi
+    done
+    return 1
+}
+
 # 指定订阅端口部署前校验: 在停旧服务/改配置之前完成, 冲突明确报错中止,
 # 不改动现有节点。查计划分配 (PREFER_443 的 443、KEEP_CREDS 沿用的已保存
 # 协议端口), 不只查当前监听 (旧服务停掉后监听检查会漏)。未指定端口直接通过。
@@ -2006,32 +2051,135 @@ validate_sub_port_early() {
         return 1
     fi
     # 计划分配冲突: KEEP_CREDS 沿用的已保存协议端口 (所选协议)
-    local env_file="${CONF_DIR}/ports.env" key saved
-    if [ "${KEEP_CREDS:-1}" = "1" ] && [ -f "$env_file" ]; then
-        local keys=""
-        [ "${P_ARGO:-0}" = "1" ] && keys="$keys ARGO_ENTRY ARGO_VL ARGO_VM ARGO_TR"
-        [ "${P_REALITY_VISION:-0}" = "1" ] && keys="$keys REALITY_VISION"
-        [ "${P_ANYTLS:-0}" = "1" ] && keys="$keys ANYTLS"
-        [ "${P_REALITY_GRPC:-0}" = "1" ] && keys="$keys REALITY_GRPC"
-        [ "${P_HY2:-0}" = "1" ] && keys="$keys HYSTERIA2"
-        [ "${P_TUIC:-0}" = "1" ] && keys="$keys TUIC"
-        [ "${P_SS:-0}" = "1" ] && keys="$keys SHADOWSOCKS"
-        [ "${P_SNELL:-0}" = "1" ] && keys="$keys SNELL"
-        [ "${P_MIERU:-0}" = "1" ] && keys="$keys MIERU"
-        [ "${P_SUDOKU:-0}" = "1" ] && keys="$keys SUDOKU"
-        for key in $keys; do
-            saved=$(grep "^${key}=" "$env_file" 2>/dev/null | tail -n 1 | cut -d= -f2 | tr -d ' \r\n')
-            if [ "$want" = "$saved" ]; then
-                echo "SUB_PORT=${want} 与已分配的协议端口冲突 (${key} 沿用已保存端口): 请换一个端口后重试" >&2
-                return 1
-            fi
-        done
+    local env_file="${CONF_DIR}/ports.env" owner=""
+    if [ "${KEEP_CREDS:-1}" = "1" ] && owner=$(saved_port_owner "$want"); then
+        echo "SUB_PORT=${want} 与已分配的协议端口冲突 (${owner} 沿用已保存端口): 请换一个端口后重试" >&2
+        return 1
     fi
     # 本机其他服务监听: 自身已保存端口 (旧订阅/旧协议, 部署时会停) 不算冲突
     local own=""
     [ -f "$env_file" ] && own=$(cut -d= -f2 "$env_file" 2>/dev/null | tr -d '\r' | tr '\n' ' ')
     if [[ " ${own} " != *" ${want} "* ]] && is_port_in_use "$want"; then
         echo "SUB_PORT=${want} 已被本机其他服务监听: 请换一个端口后重试" >&2
+        return 1
+    fi
+    return 0
+}
+
+# 指定 NaiveProxy 端口部署前校验: 与 SUB_PORT 同口径, 在停旧服务之前完成。
+# Naive 走随机高位 (方案 B, Reality 占 443), 拒绝 443; 拒绝 80 保 ACME 续期。
+validate_naive_port_early() {
+    [ "${P_NAIVE:-0}" = "1" ] || return 0
+    local want="${NAIVE_PORT_INPUT:-}"
+    [ -z "$want" ] && return 0
+    if ! [[ "$want" =~ ^[0-9]+$ ]]; then
+        echo "NAIVE_PORT=${want} 不合法: 须为 1024-65535 的整数" >&2
+        return 1
+    fi
+    if [ "$want" = "443" ]; then
+        echo "NAIVE_PORT=443 不可用: NaiveProxy 走随机高位端口与 Reality 共存 (443 留给 Reality), 请换一个高位端口或留空随机分配" >&2
+        return 1
+    fi
+    if [ "$want" = "80" ]; then
+        echo "NAIVE_PORT=80 不可用: 80 端口留给 ACME 证书签发与续期, 请换一个高位端口或留空随机分配" >&2
+        return 1
+    fi
+    if [ "$want" -lt 1024 ] || [ "$want" -gt 65535 ]; then
+        echo "NAIVE_PORT=${want} 不合法: 须为 1024-65535 的整数" >&2
+        return 1
+    fi
+    local sub_want="${SUB_PORT_INPUT:-}"
+    if [ "${VPS_MODE:-}" = "2" ] && [ -z "$sub_want" ]; then
+        sub_want="${NAT_SUB_PORT:-}"
+    fi
+    if [ -n "$sub_want" ] && [ "$want" = "$sub_want" ]; then
+        echo "NAIVE_PORT=${want} 与 SUB_PORT=${sub_want} 冲突: 请换一个端口后重试" >&2
+        return 1
+    fi
+    local env_file="${CONF_DIR}/ports.env" saved owner=""
+    if [ "${KEEP_CREDS:-1}" = "1" ] && [ -f "$env_file" ]; then
+        if owner=$(saved_port_owner "$want" NAIVE); then
+            echo "NAIVE_PORT=${want} 与已分配的协议端口冲突 (${owner} 沿用已保存端口): 请换一个端口后重试" >&2
+            return 1
+        fi
+        # 未显式指定 SUB_PORT 时订阅沿用已保存端口, 不得被 Naive 占走后静默换端口
+        if [ -z "$sub_want" ]; then
+            saved=$(grep "^SUB_PORT=" "$env_file" 2>/dev/null | tail -n 1 | cut -d= -f2 | tr -d ' \r\n')
+            if [ "$want" = "$saved" ]; then
+                echo "NAIVE_PORT=${want} 与已保存的订阅端口冲突 (SUB_PORT 沿用 ${saved}): 请换一个端口后重试" >&2
+                return 1
+            fi
+        fi
+    fi
+    local own=""
+    [ -f "$env_file" ] && own=$(cut -d= -f2 "$env_file" 2>/dev/null | tr -d '\r' | tr '\n' ' ')
+    if [[ " ${own} " != *" ${want} "* ]] && is_port_in_use "$want"; then
+        echo "NAIVE_PORT=${want} 已被本机其他服务监听: 请换一个端口后重试" >&2
+        return 1
+    fi
+    return 0
+}
+
+# 端口硬错误统一入口: AUTO 提问前与部署入口各调一次, 均在停旧服务之前
+validate_ports_early() {
+    validate_sub_port_early && validate_naive_port_early
+}
+
+# $1 端口是否与 ports.env 中其他键的已保存端口相同 (随机分配避让存量端口)
+naive_port_saved_other() {
+    saved_port_owner "$1" NAIVE >/dev/null && return 0
+    local saved=""
+    [ -f "${CONF_DIR}/ports.env" ] && saved=$(grep "^SUB_PORT=" "${CONF_DIR}/ports.env" 2>/dev/null | tail -n 1 | cut -d= -f2 | tr -d ' \r\n')
+    [ "$1" = "$saved" ]
+}
+
+# NaiveProxy 端口解析: 显式指定校验落盘; 未显式随机高位/沿用已保存。
+# 已保存端口为 80/443 或与存量端口重合时不沿用, 重新随机。成功输出端口号。
+resolve_naive_port() {
+    local want="${NAIVE_PORT_INPUT:-}"
+    if [ -n "$want" ]; then
+        validate_naive_port_early || return 1
+        if [[ " ${USED_PORTS_IN_RUN} " == *" ${want} "* ]]; then
+            echo "NAIVE_PORT=${want} 与已分配的协议端口冲突: 请换一个端口后重试" >&2
+            return 1
+        fi
+        USED_PORTS_IN_RUN="${USED_PORTS_IN_RUN} ${want}"
+        save_port_env "NAIVE" "$want"
+        echo "$want"
+        return 0
+    fi
+    local saved="" p tries=0
+    [ -f "${CONF_DIR}/ports.env" ] && saved=$(grep "^NAIVE=" "${CONF_DIR}/ports.env" 2>/dev/null | tail -n 1 | cut -d= -f2 | tr -d ' \r\n')
+    if [ "$saved" = "80" ] || [ "$saved" = "443" ] || naive_port_saved_other "$saved"; then
+        p=$(KEEP_CREDS=0 alloc_port "NAIVE" 15000 58000)
+    else
+        p=$(alloc_port "NAIVE" 15000 58000)
+    fi
+    while naive_port_saved_other "$p" && [ $tries -lt 20 ]; do
+        p=$(KEEP_CREDS=0 alloc_port "NAIVE" 15000 58000)
+        tries=$((tries+1))
+    done
+    echo "$p"
+}
+
+# NaiveProxy 为唯一协议时无可用域名即空部署: 部署入口停旧服务前硬报错。
+# 多协议时无域名只跳过 Naive (setup_naive_domain 明示), 不阻断其余协议。
+validate_naive_only_early() {
+    [ "${P_NAIVE:-0}" = "1" ] || return 0
+    local total=$(( ${P_REALITY_VISION:-0} + ${P_HY2:-0} + ${P_ARGO:-0} + ${P_TUIC:-0} + ${P_ANYTLS:-0} + ${P_REALITY_GRPC:-0} + ${P_SNELL:-0} + ${P_MIERU:-0} + ${P_SUDOKU:-0} + ${P_SS:-0} + ${P_NAIVE:-0} ))
+    [ "$total" -eq 1 ] || return 0
+    if [ "${VPS_MODE:-}" = "2" ]; then
+        echo "NaiveProxy 为唯一协议但 NAT 模式直连不可达, 部署将无节点可用: 请改选其他协议组合, 或在独立公网 IP VPS 上部署" >&2
+        return 1
+    fi
+    local domain
+    domain=$(resolve_naive_domain)
+    if [ -z "$domain" ]; then
+        echo "NaiveProxy 为唯一协议但未提供自有域名, 部署将无节点可用: 请设置 NAIVE_DOMAIN=你的域名 (已解析到本机) 后重试, 或改选其他协议组合" >&2
+        return 1
+    fi
+    if ! valid_domain_name "$domain"; then
+        echo "NaiveProxy 为唯一协议但域名格式无效: ${domain}; 请设置 NAIVE_DOMAIN=你的域名 (已解析到本机) 后重试" >&2
         return 1
     fi
     return 0
@@ -2967,6 +3115,26 @@ issue_tls_certificate() {
     TLS_IS_OFFICIAL=0
     TLS_SNI="$sni_fallback"
 
+    # 与 Reality 自有域名同域名: 共用 reality_own 证书文件 (acme.sh 按域名只有
+    # 一份安装记录, 两套文件会互相顶掉续期目标)。tls.crt/key 以符号链接指向
+    # 共用证书, 续期更新目标文件即同步; reload 同时重启 sing-box 与静态站。
+    if [ "$mode" = "acme" ] && [ -n "$domain" ] && [ "${REALITY_OWN_ACTIVE:-0}" = "1" ] \
+        && [ "$domain" = "$(resolve_reality_own_domain)" ] \
+        && reality_own_cert_valid "$domain"; then
+        manifest_set "ACME_DOMAIN" "$domain"
+        ln -sf "$(reality_own_cert_file)" "${WORK_DIR}/cert/tls.crt"
+        ln -sf "$(reality_own_key_file)" "${WORK_DIR}/cert/tls.key"
+        refresh_own_domain_cert_install "$domain" "$(reality_own_cert_file)" "$(reality_own_key_file)" \
+            "systemctl restart nyx-singbox 2>/dev/null || true; systemctl restart nyx-site 2>/dev/null || true" || true
+        TLS_IS_OFFICIAL=1
+        TLS_SNI="$domain"
+        return 0
+    fi
+    # 非共用情形先解除旧符号链接, 防后续写 tls.crt/key 时穿透覆盖共用证书
+    if [ -L "${WORK_DIR}/cert/tls.crt" ] || [ -L "${WORK_DIR}/cert/tls.key" ]; then
+        rm -f "${WORK_DIR}/cert/tls.crt" "${WORK_DIR}/cert/tls.key"
+    fi
+
     if [ "$mode" = "acme" ] && [ -n "$domain" ]; then
         show_progress 54 "正在为域名 ${domain} 申请 Let's Encrypt 正式证书..."
         manifest_set "ACME_DOMAIN" "$domain"
@@ -3049,12 +3217,43 @@ PYEOF
 }
 
 # 证书存在、SAN 含域名且剩余 >30 天返回 0 (KEEP_CREDS 沿用, 免重复签发)
+# $1=域名 $2=证书文件 (默认 reality_own.crt) $3=私钥文件 (默认 reality_own.key)
 reality_own_cert_valid() {
-    local crt
-    crt=$(reality_own_cert_file)
-    [ -s "$crt" ] && [ -s "$(reality_own_key_file)" ] || return 1
+    local crt="${2:-$(reality_own_cert_file)}" key="${3:-$(reality_own_key_file)}"
+    [ -s "$crt" ] && [ -s "$key" ] || return 1
     openssl x509 -in "$crt" -noout -checkend 2592000 >/dev/null 2>&1 || return 1
     openssl x509 -in "$crt" -noout -ext subjectAltName 2>/dev/null | grep -q "DNS:$1"
+}
+
+# 为自有域名签发正式证书并安装到指定文件: $1=域名 $2=证书 $3=私钥 $4=reloadcmd
+# 返回 0 成功; 2=80 被占用 3=acme.sh 安装失败 4=签发失败 5=签发后校验未通过
+issue_own_domain_cert() {
+    local domain="$1" crt="$2" key="$3" reloadcmd="$4"
+    # HTTP-01 需要 80 空闲; 各证书先后串行签发不冲突, 被占直接返回不抢占
+    is_port_in_use 80 && return 2
+    ensure_acme "$domain" || return 3
+    open_firewall_port 80 "tcp"
+    /root/.acme.sh/acme.sh --set-default-ca --server letsencrypt >/dev/null 2>&1 || true
+    local listen_flag=""
+    [ "${ADDR_FAMILY_CODE:-}" = "v6only" ] && listen_flag="--listen-v6"
+    # shellcheck disable=SC2086
+    /root/.acme.sh/acme.sh --issue -d "$domain" --standalone $listen_flag \
+        --keylength ec-256 --force >/dev/null 2>&1 || return 4
+    /root/.acme.sh/acme.sh --install-cert -d "$domain" --ecc \
+        --key-file "$key" --fullchain-file "$crt" \
+        --reloadcmd "$reloadcmd" >/dev/null 2>&1 || true
+    reality_own_cert_valid "$domain" "$crt" "$key" || return 5
+    chmod 600 "$key"
+    return 0
+}
+
+# 证书已有效时重跑 --install-cert, 确认续期目标文件与 reloadcmd 为当前形态
+# (存量机新增共用方时必须更新 reloadcmd, 否则续期只重启旧服务)
+refresh_own_domain_cert_install() {
+    [ -x /root/.acme.sh/acme.sh ] || return 1
+    /root/.acme.sh/acme.sh --install-cert -d "$1" --ecc \
+        --key-file "$3" --fullchain-file "$2" \
+        --reloadcmd "$4" >/dev/null 2>&1
 }
 
 write_reality_own_site() {
@@ -3210,6 +3409,7 @@ reality_own_fallback() {
     echo -e "  ${YELLOW}提示：Reality 自有域名伪装未生效 ($1), 已回退借用 SNI 模式, 节点照常部署。${NC}"
     stop_reality_own_site
     REALITY_OWN_ACTIVE=0
+    REALITY_OWN_FALLBACK_REASON="$1"
     if [ "$REALITY_SNI" = "$2" ] || [ -z "$REALITY_SNI" ]; then
         REALITY_SNI="${REALITY_FALLBACK_SNI:-www.microsoft.com}"
     fi
@@ -3225,6 +3425,7 @@ reality_own_fallback() {
 setup_reality_own_domain() {
     local server_ip="$1" server_ipv6="$2" domain
     REALITY_OWN_ACTIVE=0
+    REALITY_OWN_FALLBACK_REASON=""
     REALITY_DEST_HOST="$REALITY_SNI"
     REALITY_DEST_PORT=443
     domain=$(resolve_reality_own_domain)
@@ -3253,28 +3454,16 @@ setup_reality_own_domain() {
     mkdir -p "${WORK_DIR}/cert"
     manifest_set "REALITY_OWN_DOMAIN" "$domain"
     if ! reality_own_cert_valid "$domain"; then
-        # HTTP-01 需要 80 空闲; 与 IP 证书订阅共用 80, 先后签发不冲突, 被占则回退
-        if is_port_in_use 80; then
-            reality_own_fallback "80 端口被占用, 证书无法签发" "$domain"; return 1
-        fi
-        ensure_acme "$domain" || { reality_own_fallback "acme.sh 安装失败" "$domain"; return 1; }
-        open_firewall_port 80 "tcp"
-        /root/.acme.sh/acme.sh --set-default-ca --server letsencrypt >/dev/null 2>&1 || true
-        local listen_flag=""
-        [ "${ADDR_FAMILY_CODE:-}" = "v6only" ] && listen_flag="--listen-v6"
-        # shellcheck disable=SC2086
-        if ! /root/.acme.sh/acme.sh --issue -d "$domain" --standalone $listen_flag \
-                --keylength ec-256 --force >/dev/null 2>&1; then
-            reality_own_fallback "证书签发失败, 请检查解析与 80 端口可达性" "$domain"; return 1
-        fi
-        /root/.acme.sh/acme.sh --install-cert -d "$domain" --ecc \
-            --key-file "$(reality_own_key_file)" \
-            --fullchain-file "$(reality_own_cert_file)" \
-            --reloadcmd "systemctl restart nyx-site 2>/dev/null || true" >/dev/null 2>&1 || true
-        if ! reality_own_cert_valid "$domain"; then
-            reality_own_fallback "证书签发后校验未通过" "$domain"; return 1
-        fi
-        chmod 600 "$(reality_own_key_file)"
+        local cert_rc=0
+        issue_own_domain_cert "$domain" "$(reality_own_cert_file)" "$(reality_own_key_file)" \
+            "systemctl restart nyx-site 2>/dev/null || true" || cert_rc=$?
+        case "$cert_rc" in
+            0) ;;
+            2) reality_own_fallback "80 端口被占用, 证书无法签发" "$domain"; return 1 ;;
+            3) reality_own_fallback "acme.sh 安装失败" "$domain"; return 1 ;;
+            5) reality_own_fallback "证书签发后校验未通过" "$domain"; return 1 ;;
+            *) reality_own_fallback "证书签发失败, 请检查解析与 80 端口可达性" "$domain"; return 1 ;;
+        esac
     fi
     REALITY_OWN_SITE_PORT=$(alloc_port "REALITY_OWN_SITE" 18000 19000)
     write_reality_own_site
@@ -3293,6 +3482,26 @@ setup_reality_own_domain() {
     echo -e "  ${GREEN}Reality 自有域名伪装已生效: SNI=${domain}, handshake 目标=本机静态站 (127.0.0.1:${REALITY_OWN_SITE_PORT})。${NC}"
     echo -e "  ${DIM}提示：浏览器直访 https://${domain} 需 Reality 占用 443 (PREFER_443=1); 非 443 时伪装仍成立, 直访不通属预期。${NC}"
     return 0
+}
+
+# doctor 证书到期检查: $1=证书文件 $2=名称 $3=过期下一步 $4=缺失说明
+doctor_cert_report() {
+    local crt="$1" label="$2"
+    if [ -s "$crt" ] && command -v openssl >/dev/null 2>&1; then
+        if openssl x509 -in "$crt" -noout -checkend 0 >/dev/null 2>&1; then
+            local exp
+            exp=$(openssl x509 -in "$crt" -noout -enddate 2>/dev/null | cut -d= -f2-)
+            if openssl x509 -in "$crt" -noout -checkend 604800 >/dev/null 2>&1; then
+                doctor_report pass "${label}证书有效 (到期 ${exp})"
+            else
+                doctor_report warn "${label}证书 7 天内到期 (${exp}); 下一步: 确认 acme.sh 续期 cron, 或重新部署"
+            fi
+        else
+            doctor_report fail "${label}证书已过期; 下一步: $3"
+        fi
+    else
+        doctor_report fail "$4; 下一步: 重新部署签发"
+    fi
 }
 
 # doctor 只读检查: 自有域名伪装 (未启用只报信息行)
@@ -3317,23 +3526,8 @@ EOF
             doctor_report warn "自有域名 DNS A 解析失败; 下一步: 检查 A 记录是否指向本机且未开 CDN 代理"
         fi
     fi
-    local crt
-    crt=$(reality_own_cert_file)
-    if [ -s "$crt" ] && command -v openssl >/dev/null 2>&1; then
-        if openssl x509 -in "$crt" -noout -checkend 0 >/dev/null 2>&1; then
-            local exp
-            exp=$(openssl x509 -in "$crt" -noout -enddate 2>/dev/null | cut -d= -f2-)
-            if openssl x509 -in "$crt" -noout -checkend 604800 >/dev/null 2>&1; then
-                doctor_report pass "自有域名证书有效 (到期 ${exp})"
-            else
-                doctor_report warn "自有域名证书 7 天内到期 (${exp}); 下一步: 确认 acme.sh 续期 cron, 或重新部署"
-            fi
-        else
-            doctor_report fail "自有域名证书已过期; 下一步: 重新部署续期, 期间建议回退借用 SNI"
-        fi
-    else
-        doctor_report fail "自有域名伪装已启用但证书缺失; 下一步: 重新部署签发"
-    fi
+    doctor_cert_report "$(reality_own_cert_file)" "自有域名" \
+        "重新部署续期, 期间建议回退借用 SNI" "自有域名伪装已启用但证书缺失"
     local site_port=""
     [ -f "${CONF_DIR}/ports.env" ] && site_port=$(grep "^REALITY_OWN_SITE=" "${CONF_DIR}/ports.env" 2>/dev/null | tail -n 1 | cut -d= -f2 | tr -d ' \r\n')
     if [ -n "$domain" ] && [[ "$site_port" =~ ^[0-9]+$ ]]; then
@@ -3367,6 +3561,204 @@ PYEOF
         *)
             doctor_report warn "Reality handshake 目标为 ${dest}, 非本机静态站; 可能已回退借用 SNI, 下一步: 重新部署并查看回退原因" ;;
     esac
+}
+
+# --- NaiveProxy (可选默认关, 必须有自有域名) ---
+# 形态: sing-box naive 入站 TCP-only (HTTP/2 over TLS), 随机高位端口与
+# Reality 443 共存, 不进 PREFER_443 链。正式证书是硬前提 (客户端无法跳过
+# 证书校验, 自签节点必死), 无域名/DNS/证书任一步失败只跳过本协议并明示,
+# 其余协议照常部署; Naive 为唯一协议时部署入口提前硬报错 (见
+# validate_naive_only_early)。UDP 经 UoT 转发, 不承诺游戏级 UDP。
+
+naive_cert_file() { echo "${WORK_DIR}/cert/naive.crt"; }
+naive_key_file()  { echo "${WORK_DIR}/cert/naive.key"; }
+
+# 解析 Naive 域名: 显式 NAIVE_DOMAIN (none=明确不用) > 已保存 NAIVE_DOMAIN
+# > 显式 REALITY_DOMAIN > 已保存 Reality 域名 > 空。已保存 Naive 排在显式
+# Reality 之前, 防改 Reality 域名顺带改掉 Naive。
+resolve_naive_domain() {
+    if [ "$NAIVE_DOMAIN" = "none" ] || [ "$NAIVE_DOMAIN" = "0" ]; then
+        echo ""; return 0
+    fi
+    if [ -n "$NAIVE_DOMAIN" ]; then
+        echo "$NAIVE_DOMAIN"; return 0
+    fi
+    if [ "${KEEP_CREDS:-1}" = "1" ]; then
+        local saved
+        saved=$(nyx_setting_get "NAIVE_DOMAIN")
+        if [ -n "$saved" ]; then
+            echo "$saved"; return 0
+        fi
+    fi
+    if [ -n "$REALITY_DOMAIN" ] && [ "$REALITY_DOMAIN" != "none" ] && [ "$REALITY_DOMAIN" != "0" ]; then
+        echo "$REALITY_DOMAIN"; return 0
+    fi
+    if [ "${KEEP_CREDS:-1}" = "1" ]; then
+        nyx_setting_get "REALITY_OWN_DOMAIN"
+        return 0
+    fi
+    echo ""
+}
+
+# 域名当前解析结果 (逗号分隔, 无结果输出空), 供 DNS 不符时报实际结果
+naive_dns_actual() {
+    python3 - "$1" <<'PYEOF' 2>/dev/null
+import socket, sys
+try:
+    got = sorted({x[4][0] for x in socket.getaddrinfo(sys.argv[1], 443, proto=socket.IPPROTO_TCP)})
+except Exception:
+    got = []
+print(",".join(got))
+PYEOF
+}
+
+# 跳过 Naive: $1=原因 (含下一步) $2=域名; 不阻断部署
+naive_skip() {
+    echo -e "  ${YELLOW}提示：NaiveProxy 未生效 ($1), 已跳过该协议, 其余协议照常部署。${NC}"
+    NAIVE_ACTIVE=0
+    NAIVE_SKIP_REASON="$1"
+    nyx_setting_set "NAIVE_ENABLED" "0"
+    [ -n "$2" ] && nyx_setting_set "NAIVE_DOMAIN" "$2"
+    audit_log "naive skipped: $1"
+    return 1
+}
+
+# 启用 Naive: 域名解析 -> 证书三情形 -> 生效标志; 成功 0, 关/跳过 1
+# 证书三情形 (acme.sh 按域名只有一份安装记录, 同域名不得两套文件):
+#   与 Reality 域名相同 -> 共用 reality_own.crt, 续期双重启 sing-box+静态站
+#   与 ACME 域名相同   -> 正式证书时指向 tls.crt; 自签回退时跳过, 绝不另签
+#   独立域名           -> 自有 naive.crt, 续期重启 sing-box
+# $1=公网 IPv4 $2=公网 IPv6; 须在 setup_reality_own_domain 与
+# issue_tls_certificate 之后调用 (才能判断共用关系与 TLS_IS_OFFICIAL)
+setup_naive_domain() {
+    local server_ip="$1" server_ipv6="$2" domain
+    NAIVE_ACTIVE=0
+    NAIVE_RESOLVED_DOMAIN=""
+    NAIVE_CERT_PATH=""
+    NAIVE_KEY_PATH=""
+    NAIVE_SKIP_REASON=""
+    if [ "${P_NAIVE:-0}" != "1" ]; then
+        # 未选重装: 仅此前启用过才写关闭键; 从未启用机器 settings 零新增,
+        # 域名/端口/凭证/证书保留, 下次启用沿用
+        [ "$(nyx_setting_get NAIVE_ENABLED)" = "1" ] && nyx_setting_set "NAIVE_ENABLED" "0"
+        return 1
+    fi
+    domain=$(resolve_naive_domain)
+    if [ -z "$domain" ]; then
+        if [ "$NAIVE_DOMAIN" = "none" ] || [ "$NAIVE_DOMAIN" = "0" ]; then
+            nyx_setting_set "NAIVE_DOMAIN" ""
+            manifest_set "NAIVE_DOMAIN" ""
+            naive_skip "NAIVE_DOMAIN=none 明确不用自有域名; 下一步: 设置 NAIVE_DOMAIN=你的域名 (已解析到本机) 后重新部署" ""
+        else
+            naive_skip "未提供自有域名, NaiveProxy 必须有域名与正式证书; 下一步: 设置 NAIVE_DOMAIN=你的域名 (已解析到本机) 后重新部署" ""
+        fi
+        return 1
+    fi
+    if ! valid_domain_name "$domain"; then
+        naive_skip "域名格式无效: ${domain}; 下一步: 检查 NAIVE_DOMAIN 后重新部署" "$domain"
+        return 1
+    fi
+    local reality_domain
+    reality_domain=$(resolve_reality_own_domain)
+    # 与 Reality 同域名且同因失败 (DNS/证书/NAT): 合并明示, 不重复签发
+    if [ "$domain" = "$reality_domain" ] && [ "${REALITY_OWN_ACTIVE:-0}" != "1" ] \
+        && [ -n "${REALITY_OWN_FALLBACK_REASON:-}" ] \
+        && [ "$REALITY_OWN_FALLBACK_REASON" != "未选择 Reality 协议" ] \
+        && ! reality_own_cert_valid "$domain"; then
+        naive_skip "与 Reality 自有域名同因未生效 (${REALITY_OWN_FALLBACK_REASON}); 下一步: 处理上述原因后重新部署" "$domain"
+        return 1
+    fi
+    if [ "$VPS_MODE" = "2" ]; then
+        naive_skip "NAT 模式直连不可达; 下一步: 在独立公网 IP VPS 上部署, 或改用 Argo 隧道协议" "$domain"
+        return 1
+    fi
+    show_progress 56 "正在配置 NaiveProxy (${domain})..."
+    if ! reality_own_dns_ok "$domain" "$server_ip" "$server_ipv6"; then
+        local actual
+        actual=$(naive_dns_actual "$domain")
+        naive_skip "域名解析未指向本机公网 IP (当前解析: ${actual:-无结果}); 下一步: 检查 A/AAAA 记录 (仅 DNS, 不要开 CDN 代理), 改好后重新部署补装" "$domain"
+        return 1
+    fi
+    mkdir -p "${WORK_DIR}/cert"
+    manifest_set "NAIVE_DOMAIN" "$domain"
+    local crt="" key="" reloadcmd=""
+    if [ "$domain" = "$reality_domain" ]; then
+        crt=$(reality_own_cert_file); key=$(reality_own_key_file)
+        reloadcmd="systemctl restart nyx-singbox 2>/dev/null || true; systemctl restart nyx-site 2>/dev/null || true"
+    elif [ -n "${ACME_DOMAIN:-}" ] && [ "$domain" = "$ACME_DOMAIN" ]; then
+        if [ "${TLS_IS_OFFICIAL:-0}" != "1" ]; then
+            naive_skip "域名与 ACME 域名相同但当前为自签证书, NaiveProxy 需正式证书; 下一步: CERT_MODE=acme 重新部署, 或为 NaiveProxy 设置独立 NAIVE_DOMAIN" "$domain"
+            return 1
+        fi
+        crt="${WORK_DIR}/cert/tls.crt"; key="${WORK_DIR}/cert/tls.key"
+    else
+        crt=$(naive_cert_file); key=$(naive_key_file)
+        reloadcmd="systemctl restart nyx-singbox 2>/dev/null || true"
+    fi
+    if [ -n "$reloadcmd" ]; then
+        if reality_own_cert_valid "$domain" "$crt" "$key"; then
+            # 存量证书沿用时也要确认续期目标与 reloadcmd 为当前共用形态
+            if ! refresh_own_domain_cert_install "$domain" "$crt" "$key" "$reloadcmd"; then
+                echo -e "  ${YELLOW}提示：NaiveProxy 证书续期记录未能确认 (acme.sh 安装记录缺失), 证书到期前请重新部署; 下一步: 确认 /root/.acme.sh 下该域名记录存在。${NC}"
+            fi
+        else
+            local cert_rc=0
+            issue_own_domain_cert "$domain" "$crt" "$key" "$reloadcmd" || cert_rc=$?
+            case "$cert_rc" in
+                0) ;;
+                2) naive_skip "80 端口被占用, 证书无法签发; 下一步: 释放 80 端口后重新部署" "$domain"; return 1 ;;
+                3) naive_skip "acme.sh 安装失败; 下一步: 检查网络后重新部署" "$domain"; return 1 ;;
+                5) naive_skip "证书签发后校验未通过; 下一步: 检查解析与 80 端口可达性后重新部署" "$domain"; return 1 ;;
+                *) naive_skip "证书签发失败 (解析/80 端口/限流均可能); 下一步: 检查解析与 80 端口可达性后重新部署" "$domain"; return 1 ;;
+            esac
+        fi
+    fi
+    NAIVE_ACTIVE=1
+    NAIVE_RESOLVED_DOMAIN="$domain"
+    NAIVE_CERT_PATH="$crt"
+    NAIVE_KEY_PATH="$key"
+    nyx_setting_set "NAIVE_ENABLED" "1"
+    nyx_setting_set "NAIVE_DOMAIN" "$domain"
+    nyx_setting_set "NAIVE_CERT_PATH" "$crt"
+    audit_log "naive enabled"
+    echo -e "  ${GREEN}NaiveProxy 已生效: ${domain} (TCP HTTP/2 over TLS, 随机高位端口与 Reality 共存)。${NC}"
+    echo -e "  ${DIM}客户端边界: Mihomo 内核 >=v1.19.36 / Shadowrocket >=2.2.79; 旧内核请用 clash-legacy.yaml (不含 Naive); Surge 不支持 Naive; Clash Verge Rev 当前捆绑内核尚不支持, 需等其升核。UDP 经 UoT 转发。${NC}"
+    return 0
+}
+
+# doctor 只读检查: NaiveProxy (未启用静默, 存量机 doctor 输出不变)
+doctor_naive() {
+    [ "$(nyx_setting_get NAIVE_ENABLED)" = "1" ] || return 0
+    local domain masked crt
+    domain=$(nyx_setting_get NAIVE_DOMAIN)
+    masked="***.${domain#*.}"
+    [ "$masked" = "***.${domain}" ] && masked="***"
+    doctor_report pass "NaiveProxy 已启用 (域名 ${masked}, 已遮蔽首段)"
+    if [ -n "$domain" ]; then
+        local probe p_status p_count p_ms
+        probe=$(doctor_dns_probe "$domain" A)
+        read -r p_status p_count p_ms <<EOF
+$probe
+EOF
+        if [ "$p_status" = "ok" ]; then
+            doctor_report pass "NaiveProxy 域名 DNS A 解析正常 (${p_count} 个结果, ${p_ms}ms)"
+        else
+            doctor_report warn "NaiveProxy 域名 DNS A 解析失败; 下一步: 检查 A 记录是否指向本机且未开 CDN 代理"
+        fi
+    fi
+    crt=$(nyx_setting_get NAIVE_CERT_PATH)
+    [ -n "$crt" ] || crt=$(naive_cert_file)
+    doctor_cert_report "$crt" "NaiveProxy" \
+        "重新部署续期" "NaiveProxy 已启用但证书缺失 (${crt})"
+    local has_inbound=0
+    if [ -f "${WORK_DIR}/singbox.json" ]; then
+        grep -q '"tag": "naive-in"' "${WORK_DIR}/singbox.json" 2>/dev/null && has_inbound=1
+    fi
+    if [ $has_inbound -eq 1 ]; then
+        doctor_report pass "NaiveProxy 入站已写入 sing-box 配置"
+    else
+        doctor_report warn "NaiveProxy 已启用但配置中无 naive 入站; 下一步: 重新部署生成配置"
+    fi
 }
 
 # ------------------------------------------------------------------------------
@@ -3664,6 +4056,11 @@ cmd_status() {
     if [ "$(nyx_setting_get SAVE_IP_ENABLED)" = "1" ]; then
         panel_row "${CYAN}save-ip 出口救援:${NC} 已启用 (WARP 全局出站; nyx save-ip --off 恢复)"
     fi
+    if [ "$(nyx_setting_get NAIVE_ENABLED)" = "1" ]; then
+        local naive_port=""
+        [ -f "${CONF_DIR}/ports.env" ] && naive_port=$(grep "^NAIVE=" "${CONF_DIR}/ports.env" 2>/dev/null | tail -n 1 | cut -d= -f2)
+        echo -e "${DIM}│${NC}  ${CYAN}NaiveProxy:${NC} $(nyx_setting_get NAIVE_DOMAIN)${naive_port:+:${naive_port}} (TCP HTTP/2)"
+    fi
     panel_bottom
 }
 
@@ -3797,6 +4194,7 @@ tag_map = {
     "hy2-in": "Hysteria2",
     "tuic-in": "TUIC",
     "ss-in": "Shadowsocks",
+    "naive-in": "NaiveProxy",
 }
 for ib in cfg.get("inbounds", []):
     tag = ib.get("tag", "")
@@ -3935,6 +4333,7 @@ EOF
     case ",${protocols}," in *",Hysteria2,"*) P_HY2=1 ;; esac
     case ",${protocols}," in *",TUIC,"*) P_TUIC=1 ;; esac
     case ",${protocols}," in *",Shadowsocks,"*) P_SS=1 ;; esac
+    case ",${protocols}," in *",NaiveProxy,"*) P_NAIVE=1 ;; esac
     [ "$argo_cfg" = "1" ] && P_ARGO=1
     local unit_dir="${NYX_SYSTEMD_DIR:-/etc/systemd/system}"
     [ -f "${unit_dir}/nyx-snell.service" ] && P_SNELL=1
@@ -4061,6 +4460,7 @@ EOF
     fi
 
     doctor_reality_own
+    doctor_naive
 
     if [ "$(resolve_sub_https)" = "1" ]; then
         local cert_file end_epoch now_epoch remain_days
@@ -4526,6 +4926,8 @@ cmd_uninstall() {
     ip_cert_ip=$(manifest_get "IP_CERT_IP")
     local reality_own_domain
     reality_own_domain=$(manifest_get "REALITY_OWN_DOMAIN")
+    local naive_domain
+    naive_domain=$(manifest_get "NAIVE_DOMAIN")
     deps_installed=$(manifest_get "DEPS_INSTALLED")
 
     stop_all_services
@@ -4533,6 +4935,9 @@ cmd_uninstall() {
     rollback_all_firewall_ports
     cleaned="${cleaned}\n  - systemd 服务与进程 (含 nyx-hy2-hop, nyx-site 本机静态站)"
     [ -n "$reality_own_domain" ] && cleaned="${cleaned}\n  - Reality 自有域名证书与静态站文件 (随工作目录删除; 域名 DNS 记录请自行删除)"
+    if [ -n "$naive_domain" ] && [ "$naive_domain" != "$reality_own_domain" ] && [ "$naive_domain" != "$acme_domain" ]; then
+        cleaned="${cleaned}\n  - NaiveProxy 独立域名证书文件 (随工作目录删除; 域名 DNS 记录请自行删除)"
+    fi
     if [ -n "$NYX_FW_ROLLBACK_FAILED" ]; then
         failed="${failed}\n  - 防火墙规则残留:${NYX_FW_ROLLBACK_FAILED} (手动: iptables -D INPUT -p <协议> --dport <端口> -j ACCEPT)"
     else
@@ -4553,10 +4958,14 @@ cmd_uninstall() {
             crontab -l 2>/dev/null | grep -v "acme.sh" | crontab - 2>/dev/null || true
             rm -rf /root/.acme.sh
             cleaned="${cleaned}\n  - acme.sh 本体、证书与续期 cron (Nyx 安装)"
-        elif [ -n "$acme_domain" ] || [ -n "$ip_cert_ip" ] || [ -n "$reality_own_domain" ]; then
+        elif [ -n "$acme_domain" ] || [ -n "$ip_cert_ip" ] || [ -n "$reality_own_domain" ] || [ -n "$naive_domain" ]; then
             [ -n "$acme_domain" ] && rm -rf "/root/.acme.sh/${acme_domain}" "/root/.acme.sh/${acme_domain}_ecc"
             [ -n "$ip_cert_ip" ] && rm -rf "/root/.acme.sh/${ip_cert_ip}" "/root/.acme.sh/${ip_cert_ip}_ecc"
             [ -n "$reality_own_domain" ] && rm -rf "/root/.acme.sh/${reality_own_domain}" "/root/.acme.sh/${reality_own_domain}_ecc"
+            # 独立 Naive 域名 acme 记录一并清, 否则孤儿续期 cron 定期绑 80
+            if [ -n "$naive_domain" ] && [ "$naive_domain" != "$reality_own_domain" ] && [ "$naive_domain" != "$acme_domain" ]; then
+                rm -rf "/root/.acme.sh/${naive_domain}" "/root/.acme.sh/${naive_domain}_ecc"
+            fi
             retained="${retained}\n  - 用户原有 acme.sh (已仅删除 Nyx 域名/IP 证书目录, 续期条目随证书目录失效)"
         else
             retained="${retained}\n  - /root/.acme.sh (无 Nyx 安装标记, 未动)"
@@ -4605,7 +5014,7 @@ cmd_uninstall() {
 # 本次所选协议对应的 systemd unit 清单 (健康检查只查这些, 不误报残留)
 expected_units() {
     local units=""
-    if [ $(( ${P_REALITY_VISION:-0} + ${P_HY2:-0} + ${P_ARGO:-0} + ${P_TUIC:-0} + ${P_ANYTLS:-0} + ${P_REALITY_GRPC:-0} + ${P_SS:-0} )) -gt 0 ]; then
+    if [ $(( ${P_REALITY_VISION:-0} + ${P_HY2:-0} + ${P_ARGO:-0} + ${P_TUIC:-0} + ${P_ANYTLS:-0} + ${P_REALITY_GRPC:-0} + ${P_SS:-0} + ${P_NAIVE:-0} )) -gt 0 ]; then
         units="${units} nyx-singbox"
     fi
     [ "${P_ARGO:-0}" = "1" ] && units="${units} nyx-argo-router nyx-cloudflared"
@@ -4659,7 +5068,7 @@ cleanup_unselected_residuals() {
 
 reset_protocol_flags() {
     P_REALITY_VISION=0; P_HY2=0; P_ARGO=0; P_TUIC=0; P_ANYTLS=0
-    P_REALITY_GRPC=0; P_SNELL=0; P_MIERU=0; P_SUDOKU=0; P_SS=0
+    P_REALITY_GRPC=0; P_SNELL=0; P_MIERU=0; P_SUDOKU=0; P_SS=0; P_NAIVE=0
 }
 
 apply_protocol_selection() {
@@ -4685,14 +5094,28 @@ apply_protocol_selection() {
                     8) P_MIERU=1; cnt=$((cnt+1)) ;;
                     9) P_SUDOKU=1; cnt=$((cnt+1)) ;;
                     10) P_SS=1; cnt=$((cnt+1)) ;;
+                    11) P_NAIVE=1; cnt=$((cnt+1)) ;;
                 esac
             done
             ;;
     esac
+    # NAIVE 显式开关优先级高于协议选择: 1 叠加方案 A/B/C, 0 压过编号 11
+    if [ "${NAIVE:-}" = "1" ] && [ "$P_NAIVE" = "0" ]; then
+        P_NAIVE=1; cnt=$((cnt+1))
+    elif [ "${NAIVE:-}" = "0" ] && [ "$P_NAIVE" = "1" ]; then
+        P_NAIVE=0; cnt=$((cnt-1))
+    fi
     return $([ $cnt -gt 0 ] && echo 0 || echo 1)
 }
 
 warn_modern_protocols() {
+    if [ "$P_NAIVE" = "1" ]; then
+        echo -e "\n${YELLOW}▲ NaiveProxy 客户端边界提示：${NC}"
+        echo -e "  ${DIM}NaiveProxy 必须有自有域名与正式证书, 走随机高位端口 (443 留给 Reality)。${NC}"
+        echo -e "  ${CYAN}· Mihomo 内核 >=v1.19.36 / Shadowrocket >=2.2.79 可用; UDP 经 UoT 转发${NC}"
+        echo -e "  ${CYAN}· Surge 不支持 Naive; Clash Verge Rev 当前捆绑内核尚不支持, 需等其升核${NC}"
+        echo -e "  ${GREEN}✔ Naive 节点只进现代版 clash.yaml, clash-legacy.yaml 自动剔除供旧内核导入。${NC}"
+    fi
     if [ $((P_ANYTLS + P_MIERU + P_SUDOKU)) -gt 0 ]; then
         echo -e "\n${YELLOW}▲ 客户端版本兼容提示：${NC}"
         echo -e "  ${DIM}你已选择现代新协议 (AnyTLS / Mieru / Sudoku)，需要客户端内核支持：${NC}"
@@ -4705,6 +5128,21 @@ warn_modern_protocols() {
 # ------------------------------------------------------------------------------
 # 交互式部署向导（支持 AUTO_MODE=1 全自动无交互，支持 SNI="auto" 自动优选）
 # ------------------------------------------------------------------------------
+# 问 Naive 域名是否同时用于 Reality 伪装: $1=域名 $2=提问文案 $3=1 时同步 SNI
+ask_share_reality() {
+    local share_in=""
+    prompt_read "$2" share_in
+    if [[ ! "${share_in:-Y}" =~ ^[Nn]$ ]]; then
+        REALITY_DOMAIN="$1"
+        if [ "${3:-0}" = "1" ]; then
+            REALITY_FALLBACK_SNI="www.microsoft.com"
+            REALITY_SNI="$1"
+        fi
+    else
+        REALITY_DOMAIN="none"
+    fi
+}
+
 interactive_wizard() {
     if [ "$AUTO_MODE" = "1" ] || [ -n "$PROTOCOLS" ]; then
         preflight_check
@@ -4714,21 +5152,43 @@ interactive_wizard() {
         CERT_MODE="${CERT_MODE:-self}"
         PREFER_443="${PREFER_443:-0}"
         KEEP_CREDS="${KEEP_CREDS:-1}"
-        # SUB_PORT 硬错误先于提问校验: 冲突直接中止, 不让用户白答自有域名问题
-        if ! validate_sub_port_early; then
-            echo -e "\n${RED}订阅端口指定有误, 已中止部署 (未改动现有节点配置)。请按上方原因调整 SUB_PORT 后重试。${NC}"
+        # 端口硬错误先于提问校验: 冲突直接中止, 不让用户白答自有域名问题
+        if ! validate_ports_early; then
+            echo -e "\n${RED}端口指定有误, 已中止部署 (未改动现有节点配置)。请按上方原因调整 SUB_PORT/NAIVE_PORT 后重试。${NC}"
             return 1
         fi
-        # 自有域名伪装: REALITY_DOMAIN 预设优先; 未设且交互终端时开头只问一次,
-        # 无人值守不阻塞 (默认关, KEEP_CREDS 沿用已保存域名在部署期解析)
-        if [ -z "$REALITY_DOMAIN" ] && [ "$AUTO_MODE" = "1" ] && [ -t 0 ] \
-            && [ $((P_REALITY_VISION + P_REALITY_GRPC)) -gt 0 ]; then
-            echo -e "\n${CYAN}Reality 自有域名伪装 (可选, 默认关): 有自有域名并已解析到本机时, 伪装目标可用自己的域名与证书, SNI/证书/IP 自洽; 无域名直接回车跳过, 走借用 SNI。${NC}"
+        # 自有域名一次提问喂 Reality 伪装与 NaiveProxy: 任一域名预设不问,
+        # 靠解析优先级沿用; 无人值守不阻塞。只选 Reality 时提问与此前一致;
+        # 选了 Naive 且已有保存域名时不问, 直接沿用 (存量机升级零打扰)。
+        if [ -z "$REALITY_DOMAIN" ] && [ -z "$NAIVE_DOMAIN" ] && [ "$AUTO_MODE" = "1" ] && [ -t 0 ] \
+            && [ $((P_REALITY_VISION + P_REALITY_GRPC + P_NAIVE)) -gt 0 ]; then
             local own_in="" own_dom=""
-            prompt_read "是否启用自有域名伪装? [y/N] (默认 N): " own_in
-            if [[ "${own_in:-N}" =~ ^[Yy]$ ]]; then
-                prompt_read "请输入已解析到本机的域名 (例如 node.example.com): " own_dom
-                [ -n "$own_dom" ] && REALITY_DOMAIN="$own_dom"
+            if [ "$P_NAIVE" = "0" ]; then
+                echo -e "\n${CYAN}Reality 自有域名伪装 (可选, 默认关): 有自有域名并已解析到本机时, 伪装目标可用自己的域名与证书, SNI/证书/IP 自洽; 无域名直接回车跳过, 走借用 SNI。${NC}"
+                prompt_read "是否启用自有域名伪装? [y/N] (默认 N): " own_in
+                if [[ "${own_in:-N}" =~ ^[Yy]$ ]]; then
+                    prompt_read "请输入已解析到本机的域名 (例如 node.example.com): " own_dom
+                    [ -n "$own_dom" ] && REALITY_DOMAIN="$own_dom"
+                fi
+            else
+                local saved_dom=""
+                if [ "${KEEP_CREDS:-1}" = "1" ]; then
+                    saved_dom=$(nyx_setting_get "NAIVE_DOMAIN")
+                    [ -n "$saved_dom" ] || saved_dom=$(nyx_setting_get "REALITY_OWN_DOMAIN")
+                fi
+                if [ -z "$saved_dom" ]; then
+                    echo -e "\n${CYAN}NaiveProxy 必须有自有域名并已解析到本机 (仅 DNS, 不要开 CDN 代理), 证书/DNS 全自动, 失败只跳过 Naive 不阻断其余协议; 无域名选 N 跳过。${NC}"
+                    prompt_read "是否提供自有域名启用 NaiveProxy? [Y/n] (默认 Y): " own_in
+                    if [[ ! "${own_in:-Y}" =~ ^[Nn]$ ]]; then
+                        prompt_read "请输入已解析到本机的域名 (例如 node.example.com): " own_dom
+                        if [ -n "$own_dom" ]; then
+                            NAIVE_DOMAIN="$own_dom"
+                            if [ $((P_REALITY_VISION + P_REALITY_GRPC)) -gt 0 ]; then
+                                ask_share_reality "$own_dom" "是否同时用于 Reality 自有域名伪装? [Y/n] (默认 Y): " 0
+                            fi
+                        fi
+                    fi
+                fi
             fi
         fi
         if [ -n "$REALITY_DOMAIN" ] && [ "$REALITY_DOMAIN" != "none" ] && [ "$REALITY_DOMAIN" != "0" ]; then
@@ -4801,7 +5261,7 @@ interactive_wizard() {
     echo -e "     ${DIM}└─ VLESS-Reality-Vision + AnyTLS(动态随机填充) + Argo三路径 · 附带老版兼容订阅${NC}"
     echo -e "  ${YELLOW}C.${NC} ${BOLD}极简直连 + 可选加速组合${NC}"
     echo -e "     ${DIM}└─ VLESS-Reality-Vision + AnyTLS + Hysteria2(可选UDP加速，受移动网络策略影响)${NC}"
-    echo -e "  ${YELLOW}D.${NC} ${BOLD}自定义逐项多选${NC} ${DIM}(从 10 种协议中按需自由勾选)${NC}"
+    echo -e "  ${YELLOW}D.${NC} ${BOLD}自定义逐项多选${NC} ${DIM}(从 11 种协议中按需自由勾选)${NC}"
     local preset=""
     prompt_read "请选择方案 [A/B/C/D] (默认 A): " preset
     preset=$(echo "${preset:-A}" | tr '[:lower:]' '[:upper:]')
@@ -4818,6 +5278,7 @@ interactive_wizard() {
         echo -e "  ${YELLOW}8.${NC} Mieru (TCP)           ${DIM}(独立进程，高隐蔽强抗 DPI 协议，需 Mihomo 内核)${NC}"
         echo -e "  ${YELLOW}9.${NC} Sudoku                ${DIM}(独立进程，AEAD + 动态填充，Mihomo 原生)${NC}"
         echo -e " ${YELLOW}10.${NC} Shadowsocks           ${DIM}(轻量级原生加密，IPv6/双栈备用)${NC}"
+        echo -e " ${YELLOW}11.${NC} NaiveProxy            ${DIM}(TCP HTTP/2, 必须有自有域名; 也可 NAIVE=1 叠加方案 A/B/C)${NC}"
         while true; do
             local choices=""
             prompt_read "请输入要安装的协议编号 (空格分隔，默认 1 3): " choices
@@ -4849,9 +5310,12 @@ interactive_wizard() {
         fi
     fi
 
-    # Reality 自有域名伪装: SNI 步骤明显提示一次, 可选默认关; 选关走现有借用 SNI
+    # 自有域名一次提问喂 Reality 伪装与 NaiveProxy; 只选 Reality 时与此前
+    # 一致 (可选默认关, 选关走借用 SNI), 只选 Naive 时不出现 Reality 字样。
     local own_saved="" own_default="N"
-    if [ $((P_REALITY_VISION + P_REALITY_GRPC)) -gt 0 ] && [ "$VPS_MODE" = "1" ]; then
+    if [ "$VPS_MODE" != "1" ] && [ "$P_NAIVE" = "1" ]; then
+        echo -e "  ${YELLOW}提示：NAT 模式直连不可达, NaiveProxy 将跳过, 其余协议照常部署。${NC}"
+    elif [ "$P_NAIVE" = "0" ] && [ $((P_REALITY_VISION + P_REALITY_GRPC)) -gt 0 ] && [ "$VPS_MODE" = "1" ]; then
         [ "${KEEP_CREDS:-1}" = "1" ] && own_saved=$(nyx_setting_get "REALITY_OWN_DOMAIN")
         [ -n "$own_saved" ] && own_default="Y"
         echo -e "  ${CYAN}Reality 自有域名伪装 (可选): 有自有域名并已解析到本机 (仅 DNS, 不要开 CDN 代理) 时,${NC}"
@@ -4872,6 +5336,41 @@ interactive_wizard() {
             fi
         else
             REALITY_DOMAIN="none"
+        fi
+    elif [ "$P_NAIVE" = "1" ] && [ "$VPS_MODE" = "1" ]; then
+        if [ -n "$NAIVE_DOMAIN" ]; then
+            # 域名已预设不重复问; 两者都选且 Reality 未预设时只问是否共用
+            if [ $((P_REALITY_VISION + P_REALITY_GRPC)) -gt 0 ] && [ -z "$REALITY_DOMAIN" ] \
+                && [ "$NAIVE_DOMAIN" != "none" ] && [ "$NAIVE_DOMAIN" != "0" ]; then
+                ask_share_reality "$NAIVE_DOMAIN" "NaiveProxy 域名 ${NAIVE_DOMAIN} 是否同时用于 Reality 自有域名伪装? [Y/n] (默认 Y): " 1
+            fi
+        else
+            if [ "${KEEP_CREDS:-1}" = "1" ]; then
+                own_saved=$(nyx_setting_get "NAIVE_DOMAIN")
+                [ -n "$own_saved" ] || own_saved=$(nyx_setting_get "REALITY_OWN_DOMAIN")
+            fi
+            [ -n "$own_saved" ] || own_saved="$ACME_DOMAIN"
+            echo -e "  ${CYAN}NaiveProxy 必须有自有域名并已解析到本机 (仅 DNS, 不要开 CDN 代理), 正式证书全自动签发;${NC}"
+            echo -e "  ${CYAN}无域名或签发失败只跳过 NaiveProxy, 其余协议照常部署。${NC}"
+            local own_in=""
+            prompt_read "是否提供自有域名启用 NaiveProxy? [Y/n] (默认 Y${own_saved:+，当前 ${own_saved}}): " own_in
+            if [[ ! "${own_in:-Y}" =~ ^[Nn]$ ]]; then
+                local own_dom=""
+                prompt_read "请输入已解析到本机的域名${own_saved:+ (回车沿用 ${own_saved})} (例如 node.example.com): " own_dom
+                own_dom="${own_dom:-$own_saved}"
+                if [ -n "$own_dom" ]; then
+                    NAIVE_DOMAIN="$own_dom"
+                    if [ $((P_REALITY_VISION + P_REALITY_GRPC)) -gt 0 ]; then
+                        ask_share_reality "$own_dom" "是否同时用于 Reality 自有域名伪装? [Y/n] (默认 Y): " 1
+                    fi
+                else
+                    NAIVE_DOMAIN="none"
+                    [ $((P_REALITY_VISION + P_REALITY_GRPC)) -gt 0 ] && REALITY_DOMAIN="none"
+                fi
+            else
+                NAIVE_DOMAIN="none"
+                [ $((P_REALITY_VISION + P_REALITY_GRPC)) -gt 0 ] && REALITY_DOMAIN="none"
+            fi
         fi
     fi
 
@@ -5003,9 +5502,10 @@ deploy_all() {
     [ -f "${CONF_DIR}/creds.env" ] && had_existing_creds=1
     interactive_wizard || return 1
 
-    # SUB_PORT 互斥校验先行: 冲突在停旧服务/改配置之前报错中止, 现有节点不受影响
-    if ! validate_sub_port_early; then
-        echo -e "\n${RED}订阅端口指定有误, 已中止部署 (未改动现有节点配置)。请按上方原因调整 SUB_PORT 后重试。${NC}"
+    # 端口互斥与 Naive 唯一协议校验先行: 在停旧服务/改配置之前报错中止,
+    # 现有节点不受影响 (校验提前, 零改动中止)
+    if ! validate_ports_early || ! validate_naive_only_early; then
+        echo -e "\n${RED}部署前校验未通过, 已中止部署 (未改动现有节点配置)。请按上方原因调整后重试。${NC}"
         return 1
     fi
 
@@ -5068,7 +5568,7 @@ deploy_all() {
     fi
 
     local need_singbox=0 need_cert=0
-    [ $((P_REALITY_VISION + P_HY2 + P_ARGO + P_TUIC + P_ANYTLS + P_REALITY_GRPC + P_SS)) -gt 0 ] && need_singbox=1
+    [ $((P_REALITY_VISION + P_HY2 + P_ARGO + P_TUIC + P_ANYTLS + P_REALITY_GRPC + P_SS + P_NAIVE)) -gt 0 ] && need_singbox=1
     [ $((P_HY2 + P_TUIC + P_ANYTLS)) -gt 0 ] && need_cert=1
 
     cleanup_unselected_residuals
@@ -5163,6 +5663,9 @@ deploy_all() {
     if [ $need_cert -eq 1 ]; then
         issue_tls_certificate "$CERT_MODE" "$ACME_DOMAIN" "$REALITY_SNI"
     fi
+    # Naive 最后配置: 才能判断与 Reality/ACME 域名的证书共用关系;
+    # need_cert 不含 Naive (不依赖 tls.crt, 单独部署不生成自签证书)
+    setup_naive_domain "$server_ip" "$server_ipv6" || true
 
     show_progress 58 "正在加载或生成独立协议密钥、随机填充策略与离散端口..."
     local reality_priv="" reality_pub="" reality_sid=""
@@ -5205,6 +5708,12 @@ deploy_all() {
     pass_snell=$(load_or_gen_cred "PASS_SNELL" "openssl rand -base64 24 | tr -dc 'a-zA-Z0-9' | head -c 24")
     pass_mieru=$(load_or_gen_cred "PASS_MIERU" "openssl rand -hex 14")
     pass_sudoku=$(load_or_gen_cred "PASS_SUDOKU" "openssl rand -hex 14")
+    # Naive 凭证仅生效时生成, 默认关部署 creds.env 零新增行
+    local naive_user="" pass_naive=""
+    if [ "${NAIVE_ACTIVE:-0}" = "1" ]; then
+        naive_user=$(load_or_gen_cred "NAIVE_USER" "echo nv_\$(openssl rand -hex 4)")
+        pass_naive=$(load_or_gen_cred "PASS_NAIVE" "openssl rand -hex 14")
+    fi
 
     local urlpath_vl urlpath_vm urlpath_tr grpc_service mieru_user ss_method anytls_padding_json
     urlpath_vl=$(load_or_gen_cred "PATH_VL" "echo vl-\$(openssl rand -hex 5)")
@@ -5220,7 +5729,7 @@ deploy_all() {
     [ "$REALITY_OWN_ACTIVE" = "1" ] && [ -n "$REALITY_OWN_SITE_PORT" ] \
         && USED_PORTS_IN_RUN=" ${REALITY_OWN_SITE_PORT}"
     local p_argo_entry=0 p_argo_vl=0 p_argo_vm=0 p_argo_tr=0
-    local p_rel_v=0 p_rel_g=0 p_hy2=0 p_tuic=0 p_anytls=0 p_ss=0 p_snell=0 p_mieru=0 p_sudoku=0
+    local p_rel_v=0 p_rel_g=0 p_hy2=0 p_tuic=0 p_anytls=0 p_ss=0 p_snell=0 p_mieru=0 p_sudoku=0 p_naive=0
     local assigned_443=0
 
     if [ $P_ARGO -eq 1 ]; then
@@ -5228,6 +5737,18 @@ deploy_all() {
         p_argo_vl=$(alloc_port "ARGO_VL" 11000 14900)
         p_argo_vm=$(alloc_port "ARGO_VM" 11000 14900)
         p_argo_tr=$(alloc_port "ARGO_TR" 11000 14900)
+    fi
+
+    # Naive 端口在 Argo 之后、Vision 之前分配并登记, 后续随机分配全避让;
+    # 不进 PREFER_443 链, 443 归属与此前完全一致
+    if [ "${NAIVE_ACTIVE:-0}" = "1" ]; then
+        if ! p_naive=$(resolve_naive_port); then
+            echo -e "\n${RED}NaiveProxy 端口指定有误, 已中止部署。请按上方原因调整 NAIVE_PORT 后重试。${NC}"
+            exit 1
+        fi
+        USED_PORTS_IN_RUN="${USED_PORTS_IN_RUN} ${p_naive}"
+        open_firewall_port "$p_naive" "tcp"
+        echo -e "  ${DIM}提示：NaiveProxy 端口 TCP ${p_naive} 已在本机防火墙放行; 云安全组如有拦截, 请手动放行该端口。${NC}"
     fi
 
     if [ $P_REALITY_VISION -eq 1 ]; then
@@ -5286,7 +5807,7 @@ deploy_all() {
         fi
     fi
 
-    USED_PORTS_IN_RUN=" ${p_argo_entry} ${p_argo_vl} ${p_argo_vm} ${p_argo_tr} ${p_rel_v} ${p_rel_g} ${p_hy2} ${p_tuic} ${p_anytls} ${p_ss} ${p_snell} ${p_mieru} ${p_sudoku} ${REALITY_OWN_SITE_PORT:-}"
+    USED_PORTS_IN_RUN=" ${p_argo_entry} ${p_argo_vl} ${p_argo_vm} ${p_argo_tr} ${p_naive} ${p_rel_v} ${p_rel_g} ${p_hy2} ${p_tuic} ${p_anytls} ${p_ss} ${p_snell} ${p_mieru} ${p_sudoku} ${REALITY_OWN_SITE_PORT:-}"
     local sub_port
     if ! sub_port=$(resolve_sub_port); then
         echo -e "\n${RED}订阅端口指定有误, 已中止部署 (未改动现有节点配置)。请按上方原因调整 SUB_PORT 后重试。${NC}"
@@ -5341,12 +5862,13 @@ deploy_all() {
     # 3. 安全生成并校验 Sing-box 1.12+ 配置
     if [ $need_singbox -eq 1 ]; then
         show_progress 64 "正在生成并校验 Sing-box 按需配置..."
-        export P_ARGO P_REALITY_VISION P_REALITY_GRPC P_ANYTLS P_HY2 P_TUIC P_SS ENABLE_TFO
-        export p_argo_vl p_argo_vm p_argo_tr p_rel_v p_rel_g p_anytls p_hy2 p_tuic p_ss
+        export P_ARGO P_REALITY_VISION P_REALITY_GRPC P_ANYTLS P_HY2 P_TUIC P_SS NAIVE_ACTIVE ENABLE_TFO
+        export p_argo_vl p_argo_vm p_argo_tr p_rel_v p_rel_g p_anytls p_hy2 p_tuic p_ss p_naive
         export uuid_argo_vl uuid_argo_vm uuid_argo_tr uuid_rel_v uuid_rel_g uuid_tuic
         export urlpath_vl urlpath_vm urlpath_tr grpc_service REALITY_SNI TLS_SNI reality_priv reality_sid
         export REALITY_DEST_HOST REALITY_DEST_PORT
         export pass_anytls pass_hy2 pass_tuic pass_ss ss_method anytls_padding_json WORK_DIR OUTBOUND_STRATEGY
+        export naive_user pass_naive NAIVE_RESOLVED_DOMAIN NAIVE_CERT_PATH NAIVE_KEY_PATH
         export hy2_obfs_active pass_hy2_obfs
         export warp_active warp_global warp_domains warp_direct_domains WARP_PRIVATE_KEY WARP_PEER_PUB WARP_ENDPOINT_HOST
         export WARP_ENDPOINT_PORT WARP_ADDR_V4 WARP_ADDR_V6 WARP_RESERVED
@@ -5519,6 +6041,27 @@ if flag("P_SS"):
         "tcp_fast_open": tfo,
         "method": os.environ["ss_method"],
         "password": os.environ["pass_ss"]
+    })
+
+if flag("NAIVE_ACTIVE"):
+    # TCP-only: HTTP/2 over TLS, 不开 QUIC; 正式证书由部署期保证,
+    # sing-box check 对无 TLS 配置也放行, 不能靠校验兜底
+    inbounds.append({
+        "type": "naive",
+        "tag": "naive-in",
+        "listen": "::",
+        "listen_port": int(os.environ["p_naive"]),
+        "network": "tcp",
+        "users": [{
+            "username": os.environ["naive_user"],
+            "password": os.environ["pass_naive"]
+        }],
+        "tls": {
+            "enabled": True,
+            "server_name": os.environ["NAIVE_RESOLVED_DOMAIN"],
+            "certificate_path": os.environ["NAIVE_CERT_PATH"],
+            "key_path": os.environ["NAIVE_KEY_PATH"]
+        }
     })
 
 endpoints = []
@@ -5782,10 +6325,11 @@ EOF
 
     export WORK_DIR VPS_MODE ENABLE_TFO ENABLE_ECH TLS_IS_OFFICIAL TLS_SNI REALITY_SNI
     export direct_host direct_yaml_host server_ip server_ipv6 node_tag argo_domain
-    export P_REALITY_VISION P_HY2 P_TUIC P_ANYTLS P_REALITY_GRPC P_MIERU P_SUDOKU P_SS P_SNELL P_ARGO
-    export p_rel_v p_hy2 p_tuic p_anytls p_rel_g p_mieru p_sudoku p_ss p_snell
+    export P_REALITY_VISION P_HY2 P_TUIC P_ANYTLS P_REALITY_GRPC P_MIERU P_SUDOKU P_SS P_SNELL P_ARGO NAIVE_ACTIVE
+    export p_rel_v p_hy2 p_tuic p_anytls p_rel_g p_mieru p_sudoku p_ss p_snell p_naive
     export uuid_rel_v uuid_rel_g uuid_tuic uuid_argo_vl uuid_argo_vm uuid_argo_tr
     export reality_pub reality_sid pass_hy2 pass_tuic pass_anytls pass_mieru pass_sudoku pass_ss pass_snell
+    export naive_user pass_naive NAIVE_RESOLVED_DOMAIN
     export mieru_user ss_method grpc_service urlpath_vl urlpath_vm urlpath_tr
     export hy2_hop_active hy2_hop_start hy2_hop_end snell_ok mieru_ok sudoku_ok
     export hy2_obfs_active pass_hy2_obfs
@@ -5793,6 +6337,7 @@ EOF
     local legacy_generated="0"
     legacy_generated=$(python3 - <<'PYEOF'
 import base64, json, os
+from urllib.parse import quote as url_quote
 
 e = os.environ
 def flag(k): return e.get(k, "0") == "1"
@@ -5951,6 +6496,21 @@ if direct_host:
         blk = proxy_block(pn, "ss", direct_yaml_host, e['p_ss'],
             f"cipher: {e['ss_method']}", f"password: \"{e['pass_ss']}\"", "udp: true", f"tfo: {tfo_bool}")
         add_proxy(pn, blk, is_legacy=True)
+
+if flag("NAIVE_ACTIVE"):
+    # server 必须为域名 (证书校验与 SNI 靠它); 只进现代订阅, legacy 剔除
+    # (旧 Mihomo 内核遇未知 type 可能整份订阅加载失败, 按最坏处理)
+    pn = f"{node_tag}-Naive"
+    naive_dom = e["NAIVE_RESOLVED_DOMAIN"]
+    nodes.append(
+        f"naive+https://{url_quote(e['naive_user'], safe='')}:{url_quote(e['pass_naive'], safe='')}"
+        f"@{naive_dom}:{e['p_naive']}/?padding=true#{pn}"
+    )
+    blk = proxy_block(pn, "naive", naive_dom, e['p_naive'],
+        f"username: \"{e['naive_user']}\"", f"password: \"{e['pass_naive']}\"",
+        "protocol: https", "udp: true", "udp-over-tcp: true", "udp-over-tcp-version: 2",
+        f"sni: {naive_dom}", "skip-cert-verify: false")
+    add_proxy(pn, blk, is_legacy=False)
 
 if flag("P_SNELL") and flag("snell_ok"):
     if e.get("VPS_MODE") != "2" and server_ip:
@@ -6182,12 +6742,24 @@ PYEOF
         sub_mode_desc="${sub_mode_desc} | 明文 HTTP (优先 nyx qr 扫码)"
     fi
 
+    local legacy_excluded="AnyTLS/Mieru/Sudoku/ECH"
+    [ "${NAIVE_ACTIVE:-0}" = "1" ] && legacy_excluded="${legacy_excluded}/Naive"
     local legacy_block=""
     if [ "$legacy_generated" = "1" ]; then
-        legacy_block="5. 旧版安卓 Clash Meta (v2.8~v2.10) / 老内核专用兼容订阅 (自动剔除 AnyTLS/Mieru/Sudoku/ECH):
+        legacy_block="5. 旧版安卓 Clash Meta (v2.8~v2.10) / 老内核专用兼容订阅 (自动剔除 ${legacy_excluded}):
 ${clash_legacy_url}"
     else
         legacy_block="5. 老客户端兼容订阅: 当前仅选择了现代新协议，无传统兼容节点，已跳过生成 clash-legacy.yaml。"
+    fi
+
+    local naive_block=""
+    if [ "${NAIVE_ACTIVE:-0}" = "1" ]; then
+        naive_block="  - NaiveProxy : ${NAIVE_RESOLVED_DOMAIN}:${p_naive} (TCP HTTP/2, 非 443 伪装弱一截仍为真 TLS+h2; 请确认云安全组已放行 TCP ${p_naive})
+  - Naive客户端 : Mihomo 内核 >=v1.19.36 / Shadowrocket >=2.2.79; Surge 不支持; Clash Verge Rev 当前捆绑内核尚不支持。优先 clash.yaml 现代订阅导入, nodes.txt 链接兼容性有限。UDP 经 UoT 转发。
+"
+    elif [ "${P_NAIVE:-0}" = "1" ] && [ -n "${NAIVE_SKIP_REASON:-}" ]; then
+        naive_block="  - NaiveProxy : 已跳过 (${NAIVE_SKIP_REASON})
+"
     fi
 
     # 部署结尾健康检查: 逐服务验活, 结果写入汇总顶部 (不再只追加末尾)
@@ -6230,7 +6802,7 @@ EOF2
   - Hy2 跳跃 : ${hop_desc}
   - Hy2 混淆 : ${obfs_desc}
   - WARP解锁 : ${warp_desc}
-  - 开机自启 : $(has_systemd && echo "已注册 Systemd 服务 (VPS重启自动恢复)" || echo "后台守护模式")
+${naive_block}  - 开机自启 : $(has_systemd && echo "已注册 Systemd 服务 (VPS重启自动恢复)" || echo "后台守护模式")
   - 订阅策略 : ${sub_mode_desc}
 
 [客户端提示 (有限测试, 非兼容保证)]
