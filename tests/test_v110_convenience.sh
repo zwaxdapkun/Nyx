@@ -70,12 +70,12 @@ SUB_PORT_INPUT="8443"; validate_sub_port_early >/dev/null 2>&1 && ok "合法指�
 SUB_PORT_INPUT=""; validate_sub_port_early >/dev/null 2>&1 && ok "未指定通过" || bad "未指定通过"
 SUB_PORT_INPUT="abc"; validate_sub_port_early >/dev/null 2>&1 && bad "非法端口部署前报错" || ok "非法端口部署前报错"
 # 校验位置: deploy_all 中须在 stop_all_services 之前
-vline=$(grep -n "validate_sub_port_early" nyx.sh | tail -n 1 | cut -d: -f1)
+vline=$(grep -n "validate_ports_early" nyx.sh | tail -n 1 | cut -d: -f1)
 sline=$(grep -n "stop_all_services" nyx.sh | tail -n 1 | cut -d: -f1)
 [ "$vline" -lt "$sline" ] && ok "校验在停旧服务之前" || bad "校验在停旧服务之前 (v=$vline s=$sline)"
 
 # 校验顺序: AUTO 路径 SUB_PORT 校验须在自有域名提问之前
-wline=$(grep -n "validate_sub_port_early" nyx.sh | sed -n '2p' | cut -d: -f1)
+wline=$(grep -n "validate_ports_early" nyx.sh | sed -n '2p' | cut -d: -f1)
 pline=$(grep -n "是否启用自有域名伪装" nyx.sh | head -n 1 | cut -d: -f1)
 [ -n "$wline" ] && [ "$wline" -lt "$pline" ] && ok "SUB_PORT 校验在自有域名提问之前" || bad "SUB_PORT 校验在自有域名提问之前 (w=$wline p=$pline)"
 grep -q "interactive_wizard || return 1" nyx.sh && ok "向导校验失败中止部署" || bad "向导校验失败中止部署"
