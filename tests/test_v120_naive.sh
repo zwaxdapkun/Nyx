@@ -292,6 +292,9 @@ grep -q 'PIN_SINGBOX_VER="1.14.13"' nyx.sh && ok "sing-box 锁定 1.14.13" || ba
 grep -q "Mihomo 内核 >=v1.19.36" nyx.sh && ok "文案 Mihomo 内核下限" || bad "文案 Mihomo 内核下限"
 grep -q "Surge 不支持" nyx.sh && ok "文案 Surge 不支持" || bad "文案 Surge 不支持"
 grep -q "Shadowrocket >=2.2.79" nyx.sh && ok "文案 Shadowrocket 下限" || bad "文案 Shadowrocket 下限"
+grep -q "FlClash 官方版未提" nyx.sh && ok "文案 FlClash 未提支持" || bad "文案 FlClash 未提支持"
+grep -q "整份校验失败" nyx.sh && ok "文案 Verge 整份失败明示" || bad "文案 Verge 整份失败明示"
+grep -q "clash-naive.yaml" nyx.sh && ok "文案 独立订阅明示" || bad "文案 独立订阅明示"
 grep -q "是否同时用于 Reality 自有域名伪装" nyx.sh && ok "向导共用提问" || bad "向导共用提问"
 grep -Fq '11.${NC} NaiveProxy' nyx.sh && ok "向导清单 11 号" || bad "向导清单 11 号"
 
