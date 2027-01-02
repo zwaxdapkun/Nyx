@@ -25,8 +25,8 @@ export PATH=$PATH:/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin
 # ------------------------------------------------------------------------------
 # 版本与仓库元数据（每次迭代升级仅需递增 NYX_VERSION 与 NYX_BUILD_DATE）
 # ------------------------------------------------------------------------------
-NYX_VERSION="1.1.0"
-NYX_BUILD_DATE="2027-01-01"
+NYX_VERSION="1.2.0"
+NYX_BUILD_DATE="2027-01-02"
 NYX_CHANNEL="stable"
 REPO_RAW_URL="https://raw.githubusercontent.com/zwaxdapkun/Nyx/main/nyx.sh"
 
@@ -76,13 +76,6 @@ term_width() {
 panel_row() { echo -e "${DIM}│${NC}  $1"; }
 
 # 状态图标统一: on=绿圆点 off=灰空心 warn=黄三角
-status_icon() {
-    case "$1" in
-        on)   printf '%s' "${GREEN}●${NC}" ;;
-        warn) printf '%s' "${YELLOW}▲${NC}" ;;
-        *)    printf '%s' "${DIM}○${NC}" ;;
-    esac
-}
 
 # ------------------------------------------------------------------------------
 # 环境变量默认值（支持无交互一键部署）
