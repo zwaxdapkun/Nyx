@@ -278,6 +278,7 @@ has "$clash_naive" "Reality-Vision" "clash-naive 含全部节点"
 hasnt "$clash_naive" "ech-opts" "clash-naive 无 ech-opts"
 hasnt "$legacy" "naive" "legacy 剔除 naive"
 has "$nodes" "naive+https://nv_ab12:naivepass@naive.example.com:23456/?padding=true#Nyx-Naive" "nodes.txt naive 链接"
+has "$nodes" "http2://bnZfYWIxMjpuYWl2ZXBhc3NAbmFpdmUuZXhhbXBsZS5jb206MjM0NTY=?padding=1&uot=2&peer=naive.example.com#Nyx-Naive" "nodes.txt Shadowrocket http2 链接"
 hasnt "$surge" "naive" "surge 不写 naive"
 NAIVE_ACTIVE="0"; export NAIVE_ACTIVE
 gen_run && ok "生成器运行 (Naive 关)" || bad "生成器运行 (Naive 关)"
