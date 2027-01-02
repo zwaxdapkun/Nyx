@@ -108,7 +108,7 @@ AUTO_MODE=1 PROTOCOLS="A" SNI="auto" PREFER_443=1 bash <(curl -fsSL https://raw.
 | **A** *(默认)* | **纯 TCP 高稳** | `VLESS-Reality-Vision` + `Argo 三路径 (VMess/VLESS/Trojan)` | 无 UDP 波动，适合多数主流客户端 |
 | **B** | **现代双 TCP 抗特征** | `VLESS-Reality-Vision` + `AnyTLS` + `Argo 三路径` | 增加第二条随机填充 TCP 备线，附带老版兼容订阅 |
 | **C** | **极简直连 + 可选加速** | `VLESS-Reality-Vision` + `AnyTLS` + `Hysteria2` | 适合对 UDP 较友好的线路，Hysteria2 作为可选加速 |
-| **D** | **自定义按需多选** | 10 种协议自由勾选 | 进阶按需组装，绝不安装未勾选组件 |
+| **D** | **自定义按需多选** | 11 种协议自由勾选 | 进阶按需组装，绝不安装未勾选组件 |
 
 ### 协议 × 客户端兼容矩阵
 
@@ -275,7 +275,7 @@ ACME 正式证书与固定 Argo 隧道，不用换架构。
 - A（默认）：Reality + Argo 三路径，纯 TCP，兼容性最好，适合大多数线路。
 - B：A + AnyTLS，多一条随机填充 TCP 备线，适合想加强抗特征的用户。
 - C：Reality + AnyTLS + Hysteria2，无 Argo，适合 UDP 友好的线路。
-- D：10 协议自定义，适合明确知道自己要什么的进阶用户。
+- D：11 协议自定义，适合明确知道自己要什么的进阶用户。
 
 ### 支持哪些系统和架构？
 Debian / Ubuntu / CentOS / Alpine，amd64 / arm64 / armv7 / 386。
