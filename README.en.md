@@ -19,7 +19,7 @@
 
 **A modular proxy deployment and operations suite for ordinary Linux VPS instances: no domain required, a single sing-box core, per-host randomized defaults, and subscriptions that keep older clients working.**
 
-[![Version](https://img.shields.io/badge/Version-v1.1.0-7c3aed?style=flat-square)](https://github.com/zwaxdapkun/Nyx/releases)
+[![Version](https://img.shields.io/badge/Version-v1.2.0-7c3aed?style=flat-square)](https://github.com/zwaxdapkun/Nyx/releases)
 [![Core](https://img.shields.io/badge/Core-Sing--box%201.12%2B%20%7C%20Argo-0ea5e9?style=flat-square)](https://github.com/SagerNet/sing-box)
 [![Platform](https://img.shields.io/badge/OS-Debian%20%7C%20Ubuntu%20%7C%20CentOS%20%7C%20Alpine-10b981?style=flat-square)](#requirements)
 [![Arch](https://img.shields.io/badge/Arch-amd64%20%7C%20arm64%20%7C%20armv7%20%7C%20386-f59e0b?style=flat-square)](#requirements)
@@ -61,7 +61,7 @@ Nyx is built for regular VPS instances, small NAT hosts, and high-latency links 
 - **Two subscription flavors, plus terminal QR codes.** Nyx writes both `clash.yaml` (full modern profile) and `clash-legacy.yaml` (AnyTLS, Mieru, Sudoku, and ECH stripped out, so older Android Clash Meta builds import it instead of rejecting the whole file). `nyx qr` renders a per-node QR code in the terminal using pure Python, so you can import a node by scanning instead of exposing a plain-HTTP subscription URL.
 - **Install only what you select, remove only what was installed.** Unselected protocols download no binaries, open no ports, and start no processes. Everything runs under `systemd` with restart-on-failure, and uninstall rolls back firewall and port-hopping rules against an install ledger, verifying each rule and printing a three-part report: removed, kept (with reasons), and failed.
 
-Optional extras, off by default: [Reality own-domain camouflage](#reality-own-domain-camouflage), [WARP routing](#warp-routing-unlock), [egress rescue (`nyx save-ip`)](#egress-rescue-nyx-save-ip), [IP-certificate HTTPS subscriptions](#ip-certificate-https-subscriptions), and [backup/restore](#backup-and-restore).
+Optional extras, off by default: [NaiveProxy heterogeneous backup](#naiveproxy-heterogeneous-backup), [Reality own-domain camouflage](#reality-own-domain-camouflage), [WARP routing](#warp-routing-unlock), [egress rescue (`nyx save-ip`)](#egress-rescue-nyx-save-ip), [IP-certificate HTTPS subscriptions](#ip-certificate-https-subscriptions), and [backup/restore](#backup-and-restore).
 
 ---
 
@@ -166,6 +166,7 @@ The table below describes protocol and field support. It does not mean every cli
 | **Argo: VLESS-WS / Trojan-WS** | TCP (CDN) | ✅ | ✅ | ✅ | ✅ | Share the same tunnel as VMess; no extra process |
 | **AnyTLS** | TCP | ✅ | ⚠️ needs `v2.11+`; direct timeouts seen in limited testing | ⚠️ needs `v2.2.80+` | ⚠️ needs sing-box core | Per-host random padding; older CMFA: use the legacy subscription |
 | **Hysteria2 / TUIC v5** | QUIC/UDP | ✅ | ⚠️ supported; results vary by version and network | ✅ | ✅ | Optional UDP acceleration; some mobile networks throttle UDP |
+| **NaiveProxy** (optional) | TCP (HTTP/2 over TLS) | ⚠️ needs Mihomo core `v1.19.36+`; Verge bundled core does not support it | ⚠️ same; FlClash official builds do not mention support | ✅ needs `v2.2.79+` | ⚠️ needs sing-box core | Own domain required; not in the main subscription, see below |
 | **Snell v4 / Mieru / Sudoku** | TCP | ✅ (Mihomo) | ⚠️ partial | ⚠️ Snell only | ❌ | Separate on-demand processes for specific needs |
 
 ### Client suggestions from limited testing
@@ -259,6 +260,51 @@ nyx uninstall      # Uninstall with ledger-based rollback and a three-part clean
 ---
 
 ## Optional Features
+
+### NaiveProxy heterogeneous backup
+
+Off by default. The intent in one sentence: give users who already own
+a domain one more backup path that is heterogeneous to Reality, reusing
+the existing domain and certificate setup, while adding no burden for
+users without a domain. It does not replace the Reality default path
+and is not part of Plans A/B/C; it is protocol 11 in the wizard, or
+`NAIVE=1` layered on any plan (`NAIVE=0` forces it off).
+
+Cost of enabling, stated up front:
+
+- An own domain resolving to this host (DNS only, no CDN proxy) and a
+  real certificate are required; clients cannot skip certificate
+  validation, so a self-signed node would never connect. The domain
+  defaults to `REALITY_DOMAIN` and shares its certificate, or set
+  `NAIVE_DOMAIN=node.example.com` separately. Missing domain, DNS
+  mismatch, or certificate failure skips Naive only, with the reason
+  printed; other protocols deploy as usual. If Naive is the only
+  selected protocol, deployment stops early with a clear error instead
+  of producing an empty install.
+- It listens on a random high TCP port alongside Reality on 443
+  (`NAIVE_PORT` can pin it; 80/443 are refused). UDP goes through
+  UoT; game-grade UDP behavior is not promised.
+
+Client support, plainly: Shadowrocket `v2.2.79+` and Mihomo core
+`v1.19.36+` support it. The Clash Verge Rev bundled core does not
+(importing a subscription that contains Naive fails the whole file),
+FlClash official builds do not mention Naive support, and Surge does
+not support it.
+
+Three subscription paths:
+
+1. The main `clash.yaml` does **not** contain Naive and is
+   byte-identical whether Naive is on or off, so existing clients
+   (including Clash Verge Rev) are unaffected; `clash-legacy.yaml`
+   does not contain it either.
+2. A separate `clash-naive.yaml` holds all nodes including Naive, for
+   Mihomo `v1.19.36+` and other naive-capable cores only; older cores
+   reject the whole file.
+3. The link subscription (`nodes.txt` / `sub.txt`) carries Naive
+   share links: `http2://` is the Shadowrocket-native form (padding
+   and UoT included; the UI shows type HTTP2, name `Nyx-Naive`), and
+   `naive+https://` is the generic form. Updating the link
+   subscription in Shadowrocket brings Naive along with it.
 
 ### Reality own-domain camouflage
 
@@ -410,6 +456,31 @@ Treat them separately. TUIC uses QUIC/UDP, so check the UDP port and security gr
 ### Older Android Clash Meta rejects the subscription. Why?
 
 Import `clash-legacy.yaml` instead. The modern `clash.yaml` contains fields (AnyTLS, Mieru, Sudoku, ECH) that older cores do not recognize, and those builds fail the whole file rather than skipping unknown entries. The legacy file has them stripped out.
+
+### Nodes are missing, or the subscription will not load. Why?
+
+Separate "subscription not fetched" from "nodes filtered out": Nyx
+serves fixed subscription files by path and does not vary content by
+client user-agent. An older core that does not recognize newer
+protocol fields can fail the whole file, which looks like a failed
+fetch or missing nodes. Older Android Clash Meta should use
+`clash-legacy.yaml`. With Naive enabled, Clash Verge Rev should stay
+on the main `clash.yaml` (no Naive inside) and not import
+`clash-naive.yaml`. If Shadowrocket does not show Naive, check that
+you subscribed via the link subscription (`nodes.txt` / `sub.txt`),
+not a Clash YAML subscription.
+
+### What is NaiveProxy here? Should I enable it?
+
+An optional heterogeneous backup, off by default: one more backup
+path for users who already own a domain, reusing the existing domain
+and certificate setup, with no burden for users without a domain.
+The cost: own domain plus a real certificate, a random high port,
+UDP via UoT. Only Shadowrocket `v2.2.79+` and Mihomo core
+`v1.19.36+` support it; the Clash Verge Rev bundled core, FlClash
+official builds, and Surge do not. Without a domain or a supporting
+client, leave it off; the default path is unaffected. See
+[NaiveProxy heterogeneous backup](#naiveproxy-heterogeneous-backup).
 
 ### Is a plain-HTTP subscription URL safe?
 

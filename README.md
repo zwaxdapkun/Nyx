@@ -13,7 +13,7 @@
 
 **面向普通 Linux VPS 的零域名友好、纯单核极简、默认反指纹、主流客户端兼容的代理部署与运维套件**
 
-[![Version](https://img.shields.io/badge/Version-v1.1.0-7c3aed?style=flat-square)](https://github.com/zwaxdapkun/Nyx/releases)
+[![Version](https://img.shields.io/badge/Version-v1.2.0-7c3aed?style=flat-square)](https://github.com/zwaxdapkun/Nyx/releases)
 [![Core](https://img.shields.io/badge/Core-Sing--box%201.12%2B%20%7C%20Argo-0ea5e9?style=flat-square)](https://github.com/SagerNet/sing-box)
 [![Platform](https://img.shields.io/badge/OS-Debian%20%7C%20Ubuntu%20%7C%20CentOS%20%7C%20Alpine-10b981?style=flat-square)](#)
 [![Arch](https://img.shields.io/badge/Arch-amd64%20%7C%20arm64%20%7C%20armv7%20%7C%20386-f59e0b?style=flat-square)](#)
@@ -37,6 +37,7 @@
 * 🧹 **按需模块化与可验证卸载**：未勾选的协议不下载二进制、不放行端口、不拉起进程；原生适配 Sing-box 1.12+ 规范，全组件托管至 `systemd` 开机自启，卸载时按台账撤回防火墙与端口跳跃规则并逐条校验，输出三段式清理报告（已清理 / 保留项及原因 / 清理失败）。
 * 🌐 **WARP 路由解锁（可选，默认关）**：指定域名（流媒体/AI 服务等，清单可自定义）经 Cloudflare WARP 出站，其余流量直连；注册失败自动降级全直连，不影响节点可用性。
 * 🎭 **Reality 自有域名伪装（可选，默认关）**：有自有域名并解析到本机时，Reality 伪装目标可指向本机真实站点（自己的域名、证书与页面，SNI/证书/IP 自洽）；向导与一行流各提示一次，`REALITY_DOMAIN=node.example.com` 预设直接启用，DNS/证书/站点任一步失败自动回退借用 SNI，不阻断部署。本机静态站 ALPN 为 `http/1.1`（无 h2），浏览器直访需 Reality 占 443。
+* 🧭 **NaiveProxy 异构备份（可选，默认关）**：纳入 Naive 的意图一句话——为已有自有域名的用户多一条与 Reality 异构的备份路径，复用已有域名与证书基础设施，可选默认关，无域名用户零负担。启用代价与客户端限制见下方「NaiveProxy」一节，启用前请先看。
 * 🛟 **出口救援 `nyx save-ip`**：出口 IP 定位异常（被判为中国大陆）时，一键切换 WARP 全局出站，`nyx save-ip --off` 恢复原策略。只改出站、不解决入站被墙；免费 WARP 路由下延迟可能上升数倍，属应急手段；验证失败自动回滚，不留坏配置。
 * 🔒 **IP 证书加密订阅（可选，默认关）**：无域名也可为订阅启用 HTTPS（Let's Encrypt 短效 IP 证书，160 小时自动续期）；签发失败降级明文 HTTP 并强警告，节点不受影响。
 * 💾 **备份与审计**：`nyx backup` / `nyx restore` 打包恢复配置；防火墙变更记入 `/etc/nyx/audit.log`；服务异常退出自动拉起（`Restart=on-failure`）。
@@ -120,6 +121,7 @@ AUTO_MODE=1 PROTOCOLS="A" SNI="auto" PREFER_443=1 bash <(curl -fsSL https://raw.
 | **Argo: VLESS-WS / Trojan-WS** | TCP (CDN) | ✅ | ✅ | ✅ | ✅ | 与 VMess 共用单隧道，零额外开销 |
 | **AnyTLS** | TCP | ✅ | ⚠️ 需 `v2.11+`；有限测试曾出现直连超时 | ⚠️ 需 `v2.2.80+` | ⚠️ 需 sing-box 内核 | 单机动态随机 Padding；旧版 CMFA 请用兼容订阅 |
 | **Hysteria2 / TUIC v5** | QUIC/UDP | ✅ | ⚠️ 支持协议；结果受版本与网络影响 | ✅ | ✅ | 可选 UDP 加速，受部分移动网络策略影响 |
+| **NaiveProxy**（可选） | TCP (HTTP/2 over TLS) | ⚠️ 需 Mihomo 内核 `v1.19.36+`，Verge 当前捆绑内核不支持 | ⚠️ 同左，FlClash 官方版未提支持 | ✅ 需 `v2.2.79+` | ⚠️ 需 sing-box 内核 | 必须自有域名；不进主订阅，见下节 |
 | **Snell v4 / Mieru / Sudoku** | TCP | ✅ (Mihomo) | ⚠️ 部分支持 | ⚠️ 仅 Snell | ❌ | 独立按需进程，面向进阶场景 |
 
 ### 客户端选择提示（有限测试）
@@ -135,6 +137,40 @@ Karing 使用 sing-box 相关核心，Nyx 服务端也使用 sing-box；这可�
 
 > [!IMPORTANT]
 > 选择 **方案 B** 或自定义勾选 `AnyTLS` / `Mieru` / `Sudoku` 时，Nyx 会并行输出 **`clash.yaml`**（现代全功能版）与 **`clash-legacy.yaml`**（自动过滤新协议与 ECH 字段）。使用旧版安卓 Clash Meta（`v2.8–v2.10`）请直接导入 `clash-legacy.yaml`，避免因不识别新字段导致整份订阅加载失败。
+
+### NaiveProxy（可选，默认关）：意图、代价与订阅路径
+
+**意图一句话**：为已有自有域名的用户多一条与 Reality 异构的备份路径，
+复用已有域名与证书基础设施，可选默认关，无域名用户零负担。
+它不替代 Reality 默认路径，也不进方案 A/B/C；向导中为 11 号协议，
+一行流用 `NAIVE=1` 叠加任意方案，`NAIVE=0` 强制关闭。
+
+**启用代价（启用前先确认）**：
+- 必须有自有域名并解析到本机（仅 DNS，不要开 CDN 代理），且需要
+  正式证书——客户端无法跳过证书校验，自签节点不可用。域名默认沿用
+  `REALITY_DOMAIN` 并共用其证书，也可独立设置
+  `NAIVE_DOMAIN=node.example.com`；无域名、DNS 不符或证书失败时只
+  跳过 Naive 并明示原因，其余协议照常部署（Naive 为唯一协议时
+  提前硬报错，不产生空部署）。
+- 走随机高位 TCP 端口与 Reality 443 共存（`NAIVE_PORT` 可指定，
+  拒绝 80/443）；UDP 经 UoT 转发，不承诺游戏级 UDP 表现。
+
+**客户端支持（明示）**：
+- ✅ 支持：Shadowrocket `v2.2.79+`；Mihomo 内核 `v1.19.36+`。
+- ❌ 不支持：Clash Verge Rev 当前捆绑内核（导入含 Naive 的订阅会
+  整份校验失败，需等其升级内核）；FlClash 官方版未提 Naive 支持；
+  Surge 不支持。
+
+**三条订阅路径**：
+1. 主订阅 `clash.yaml` **不含 Naive**，启用前后逐字节不变，现有
+   客户端（含 Clash Verge Rev）零影响；`clash-legacy.yaml` 同样不含。
+2. 独立订阅 `clash-naive.yaml` 含全部节点（含 Naive），仅供
+   Mihomo `v1.19.36+` 等支持 naive 的内核导入，旧内核导入会整份
+   校验失败。
+3. 链接订阅（`nodes.txt` / `sub.txt`）含 Naive 分享链接，其中
+   `http2://` 为 Shadowrocket 原生格式（带 padding 与 UoT，界面
+   类型显示 HTTP2、名称 `Nyx-Naive`），`naive+https://` 为通用
+   格式；Shadowrocket 用链接订阅更新即可随订阅拿到 Naive。
 
 ---
 
@@ -193,6 +229,9 @@ nyx uninstall      # 卸载并按台账回滚规则, 输出三段式清理报告
 | `SUB_HTTPS` | `1` / `0` | `0` | IP 证书加密订阅开关（需 80 端口可达；失败降级 HTTP 并警告） |
 | `SUB_PORT` | `8443` 等端口号 | 空（随机分配，沿用已保存） | 指定订阅端口，与 `SUB_HTTPS` 可组合；与 Reality 443 等已占用端口冲突时明确报错中止，不自动换端口。NAT 模式与 `NAT_SUB_PORT` 同义，双设须一致 |
 | `REALITY_DOMAIN` | `node.example.com` / `none` | 空（关） | Reality 自有域名伪装：域名须已解析到本机（仅 DNS，不要开 CDN 代理），证书与本机静态站全自动；任一步失败回退借用 SNI，`none` 关闭 |
+| `NAIVE` | `1` / `0` | 空（由协议选择决定） | NaiveProxy 开关：`1` 强制启用（可叠加方案 A/B/C），`0` 强制关闭；必须有自有域名，见上节 |
+| `NAIVE_DOMAIN` | `node.example.com` / `none` | 空（沿用已保存或 `REALITY_DOMAIN`） | NaiveProxy 域名，须已解析到本机；`none` 明确不用 |
+| `NAIVE_PORT` | `23456` 等端口号 | 空（随机高位，沿用已保存） | NaiveProxy 指定端口，拒绝 80/443，与已占用端口冲突时部署前报错 |
 | `KEEP_CREDS` | `1` / `0` | `1` | 重跑部署时是否保留历史端口、密钥与随机填充方案 |
 
 </details>
@@ -262,6 +301,24 @@ Debian / Ubuntu / CentOS / Alpine，amd64 / arm64 / armv7 / 386。
 用 `clash-legacy.yaml` 订阅。Nyx 会同步输出现代版与老客户端兼容版，
 兼容版自动剔除 AnyTLS/Mieru/Sudoku/ECH 等旧内核不识别的字段，
 避免整份订阅加载失败。
+
+### 节点不全 / 订阅拉不到节点？
+先分清是订阅没拉到还是节点被过滤：Nyx 按路径分发固定订阅文件，
+不按客户端 UA 返回不同内容。旧内核不识别新协议字段时，整份订阅
+可能校验失败（表现为拉不到或节点不全）——旧版安卓 Clash Meta 用
+`clash-legacy.yaml`；启用 Naive 后 Clash Verge Rev 请继续用主订阅
+`clash.yaml`（不含 Naive），不要导入 `clash-naive.yaml`。
+Shadowrocket 看不到 Naive 时，确认用的是链接订阅
+（`nodes.txt` / `sub.txt`）而非 Clash YAML 订阅。
+
+### NaiveProxy 是什么？开不开？
+可选异构备份，默认关。为已有自有域名的用户多一条与 Reality
+异构的备份路径，复用已有域名与证书基础设施，无域名用户零负担。
+代价：必须自有域名加正式证书、随机高位端口、UDP 经 UoT；
+客户端仅 Shadowrocket `v2.2.79+` 与 Mihomo 内核 `v1.19.36+`
+支持，Clash Verge Rev 当前内核、FlClash 官方版、Surge 不支持。
+没有域名或客户端不支持就不要开，默认路径不受影响。
+详见上方「NaiveProxy」一节。
 
 ### 订阅链接是明文 HTTP，安全吗？
 订阅路径含 32 位随机 Token，默认限时 15 分钟自动关闭并撤回防火墙
@@ -417,6 +474,10 @@ sysctl 参数按快照还原、Nyx 目录。保留并在报告明示：系统依
 ## 📋 版本迭代记录
 
 发布节奏：大版本（x.y.0）加功能；小版本（x.y.z）只修严重问题，不加新功能。没有多平台实机抽查不发版。
+
+### `v1.2.0` (2027-01-02)
+* 🧭 **NaiveProxy 异构备份（可选，默认关）**：为已有自有域名的用户多一条与 Reality 异构的备份路径，复用已有域名与证书基础设施，无域名用户零负担。TCP-only（HTTP/2 over TLS）随机高位端口与 Reality 443 共存，`NAIVE=1` 叠加任意方案，域名默认沿用 `REALITY_DOMAIN`；无域名/证书失败只跳过本协议并明示。主订阅不含 Naive、现有客户端零影响，独立订阅 `clash-naive.yaml` 供 Mihomo `v1.19.36+`，链接订阅含 Shadowrocket 原生 `http2://`；Clash Verge Rev 当前内核、FlClash 官方版、Surge 不支持，文档明示。
+* 🛠️ **sing-box 升至 1.14.13**（官方 digest 四架构哈希锁定），修复 1.14.10 naive padding 吞字节已知问题；部署前端口硬校验、证书三情形与续期共用处理，存量机保留凭证重部署实机验证。
 
 ### `v1.1.0` (2027-01-01)
 * 🎭 **Reality 自有域名伪装（可选，默认关）**：自有域名解析到本机后，Reality 伪装目标指向本机真实站点，SNI/证书/IP 自洽；向导与一行流各提示一次，`REALITY_DOMAIN` 预设优先，DNS/证书/站点全自动，失败回退借用 SNI。doctor 增加只读检查，卸载全清理。静态站 ALPN 为 `http/1.1`。

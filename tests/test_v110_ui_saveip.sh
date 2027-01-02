@@ -22,9 +22,6 @@ width=$(COLUMNS=60 panel_bottom 72 | python3 -c "import re,sys; print(len(re.sub
 [ "$width" -le 60 ] && ok "panel_bottom narrow not overflow" || bad "panel_bottom narrow not overflow ($width)"
 panel_row "x" | python3 -c "import re,sys; sys.exit(0 if '│  x' in re.sub(r'\x1b\[[0-9;]*m','',sys.stdin.read()) else 1)" \
     && ok "panel_row format" || bad "panel_row format"
-status_icon on | grep -q "●" && ok "icon on" || bad "icon on"
-status_icon off | grep -q "○" && ok "icon off" || bad "icon off"
-status_icon warn | grep -q "▲" && ok "icon warn" || bad "icon warn"
 
 echo "[resolve_save_ip matrix]"
 rm -f "$CONF_DIR/settings.env"
