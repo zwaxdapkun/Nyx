@@ -265,13 +265,17 @@ tags = [i["tag"] for i in cfg["inbounds"]]
 assert tags.index("naive-in") > tags.index("ss-in")
 PYEOF
 clash=$(cat "$TD/gen/clash.yaml"); legacy=$(cat "$TD/gen/clash-legacy.yaml")
+clash_naive=$(cat "$TD/gen/clash-naive.yaml" 2>/dev/null || echo MISSING)
+cp "$TD/gen/clash.yaml" "$TD/clash-naive-on.yaml"
 nodes=$(cat "$TD/gen/nodes.txt"); surge=$(cat "$TD/gen/surge.conf")
-has "$clash" "type: naive" "clash 现代版含 naive"
-has "$clash" "protocol: https" "clash protocol https 显式"
-has "$clash" "udp-over-tcp-version: 2" "clash UoT v2"
-has "$clash" "sni: naive.example.com" "clash sni 域名"
-has "$clash" "skip-cert-verify: false" "clash 不跳过证书校验"
-hasnt "$clash" "ech-opts" "clash 无 ech-opts"
+hasnt "$clash" "naive" "主订阅 clash.yaml 不含 naive (旧内核零破坏)"
+has "$clash_naive" "type: naive" "独立订阅 clash-naive.yaml 含 naive"
+has "$clash_naive" "protocol: https" "clash-naive protocol https 显式"
+has "$clash_naive" "udp-over-tcp-version: 2" "clash-naive UoT v2"
+has "$clash_naive" "sni: naive.example.com" "clash-naive sni 域名"
+has "$clash_naive" "skip-cert-verify: false" "clash-naive 不跳过证书校验"
+has "$clash_naive" "Reality-Vision" "clash-naive 含全部节点"
+hasnt "$clash_naive" "ech-opts" "clash-naive 无 ech-opts"
 hasnt "$legacy" "naive" "legacy 剔除 naive"
 has "$nodes" "naive+https://nv_ab12:naivepass@naive.example.com:23456/?padding=true#Nyx-Naive" "nodes.txt naive 链接"
 hasnt "$surge" "naive" "surge 不写 naive"
@@ -279,6 +283,8 @@ NAIVE_ACTIVE="0"; export NAIVE_ACTIVE
 gen_run && ok "生成器运行 (Naive 关)" || bad "生成器运行 (Naive 关)"
 hasnt "$(cat "$TD/gen/singbox.json")" "naive" "默认关配置无 naive"
 hasnt "$(cat "$TD/gen/clash.yaml")" "naive" "默认关 clash 无 naive"
+cmp -s "$TD/clash-naive-on.yaml" "$TD/gen/clash.yaml" && ok "主订阅 Naive 开/关逐字节一致" || bad "主订阅 Naive 开/关逐字节一致"
+[ ! -f "$TD/gen/clash-naive.yaml" ] && ok "默认关不生成 clash-naive.yaml" || bad "默认关不生成 clash-naive.yaml"
 hasnt "$(cat "$TD/gen/nodes.txt")" "naive" "默认关 nodes 无 naive"
 
 echo "[wording and pins]"
