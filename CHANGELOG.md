@@ -6,6 +6,40 @@
 发布节奏：大版本（x.y.0）加功能；小版本（x.y.z）只修严重问题，
 不加新功能。没有多平台实机抽查不发版。
 
+## [1.2.0] - 2027-01-02
+
+主题：NaiveProxy 异构备份。为已有自有域名的用户多一条与 Reality
+异构的备份路径，复用已有域名与证书基础设施，可选默认关，
+无域名用户零负担；默认路径与主订阅不变。
+
+### 新增
+- NaiveProxy（可选，默认关，不进方案 A/B/C）：sing-box naive
+  入站 TCP-only（HTTP/2 over TLS），随机高位端口与 Reality 443
+  共存。向导 11 号协议，`NAIVE=1` 可叠加任意方案，`NAIVE=0`
+  强制关闭；域名默认沿用 `REALITY_DOMAIN` 并共用证书，可独立
+  `NAIVE_DOMAIN`，`NAIVE_PORT` 可指定端口（拒绝 80/443）。
+  必须有自有域名与正式证书；无域名、DNS 不符或证书失败只跳过
+  本协议并明示原因，其余协议照常部署；Naive 为唯一协议时
+  部署前硬报错。UDP 经 UoT 转发。
+- 订阅三路径：主订阅 `clash.yaml` 不含 Naive、启用前后逐字节
+  一致，现有客户端零影响；独立订阅 `clash-naive.yaml` 含全部
+  节点，供 Mihomo 内核 v1.19.36+ 导入；链接订阅含
+  Shadowrocket 原生 `http2://`（padding + UoT）与通用
+  `naive+https://`。客户端边界明示：Shadowrocket v2.2.79+、
+  Mihomo v1.19.36+ 支持；Clash Verge Rev 当前捆绑内核不支持
+  （导入含 Naive 的订阅整份校验失败）、FlClash 官方版未提
+  支持、Surge 不支持。
+
+### 变更
+- sing-box 锁定版本升至 1.14.13（官方 digest 四架构哈希），
+  修复 1.14.10 naive padding 吞字节已知问题。
+- 部署前端口硬校验覆盖 Naive 指定端口与已保存端口冲突，
+  在改动现有节点前报错；证书三情形（共用 Reality 域名证书 /
+  独立域名 / 与 ACME 域名相同借用）与续期 reload 同步，
+  不顶掉 acme.sh 续期记录。
+- 删除未被脚本调用的 `status_icon` helper（仅测试引用），
+  行为不变。
+
 ## [1.1.0] - 2027-01-01
 
 主题：v1.0 冻结后第一个功能版本。更方便、开箱率更高：
