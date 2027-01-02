@@ -149,7 +149,7 @@ See [Environment variables](#environment-variables) for the full list.
 | **A** *(default)* | Direct TCP + Argo fallback | `VLESS-Reality-Vision` + Argo three-path (VMess/VLESS/Trojan) | Most hosts and links; no UDP involved; broad client support |
 | **B** | Two direct TCP lines + Argo | `VLESS-Reality-Vision` + `AnyTLS` + Argo three-path | Adds a second direct line with randomized padding; legacy subscription included |
 | **C** | Direct only + optional UDP | `VLESS-Reality-Vision` + `AnyTLS` + `Hysteria2` | Links where UDP performs well and you do not want the Argo paths |
-| **D** | Custom selection | Any subset of the 10 supported protocols | You know exactly which protocols you want; nothing else is installed |
+| **D** | Custom selection | Any subset of the 11 supported protocols | You know exactly which protocols you want; nothing else is installed |
 
 Re-running the installer (`nyx install`) lets you switch plans later. Ports and credentials are kept by default, so existing direct-node client configs keep working; only the temporary Argo tunnel domain changes, which means re-importing the subscription once.
 
@@ -401,7 +401,7 @@ No. Plan A (Reality + Argo three-path) works with no domain. Owning one lets you
 - **A (default):** Reality + Argo three-path, plain TCP, broad client support. Start here.
 - **B:** A plus AnyTLS, a second direct TCP line with randomized padding.
 - **C:** Reality + AnyTLS + Hysteria2, no Argo. For links where UDP works well.
-- **D:** Custom subset of the 10 protocols, for users who know what they want.
+- **D:** Custom subset of the 11 protocols, for users who know what they want.
 
 ### My link has high latency. Anything to watch for?
 
