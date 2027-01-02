@@ -58,6 +58,10 @@ bash tests/test_v110_ui_saveip.sh || fail=1
 
 echo "== v1.1.0 convenience batch ==="
 bash tests/test_v110_convenience.sh || fail=1
+
+echo "== v1.2.0 naiveproxy =="
+bash tests/test_v120_naive.sh || fail=1
+
 echo "== wording audit ==="
 bash tests/test_wording.sh || fail=1
 
