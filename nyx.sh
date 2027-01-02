@@ -3064,6 +3064,29 @@ sub_scheme() {
     fi
 }
 
+# 已保存的订阅端口 (ports.env); 未部署/未保存输出空
+saved_sub_port() {
+    local p=""
+    [ -f "${CONF_DIR}/ports.env" ] && p=$(grep "^SUB_PORT=" "${CONF_DIR}/ports.env" 2>/dev/null | tail -n 1 | cut -d= -f2 | tr -d ' \r\n')
+    [[ "$p" =~ ^[0-9]+$ ]] && echo "$p"
+}
+
+# 订阅入口展示: 协议 + 端口, 主机用 * 遮蔽, 不含 token
+sub_endpoint_label() {
+    local p; p=$(saved_sub_port)
+    [ -n "$p" ] && echo "$(sub_scheme)://*:${p}"
+}
+
+# 临时订阅剩余时间展示; 无 deadline/已过期输出空
+sub_remaining_label() {
+    local dl="" now left
+    [ -f "${WORK_DIR}/nyx-sub.deadline" ] && dl=$(tr -d ' \r\n' < "${WORK_DIR}/nyx-sub.deadline")
+    [[ "$dl" =~ ^[0-9]+$ ]] || return 0
+    now=$(date +%s); left=$((dl - now))
+    [ "$left" -gt 0 ] || return 0
+    echo "剩余约 $(( (left + 59) / 60 )) 分钟"
+}
+
 # 为公网 IP 申请/续期 shortlived 证书; 成功 0, 失败 1 (调用方降级)
 # $1=公网 IPv4
 issue_ip_certificate() {
@@ -4014,7 +4037,9 @@ cmd_status() {
         local spid
         spid=$(cat "${WORK_DIR}/nyx-sub.pid" 2>/dev/null)
         if [[ "$spid" =~ ^[0-9]+$ ]] && kill -0 "$spid" 2>/dev/null; then
-            echo -e "${DIM}│${NC}  ${YELLOW}▲${NC} 临时订阅服务 (PID:${spid}) : ${GREEN}运行中 (限时自动关闭)${NC}"
+            local sub_ep sub_left
+            sub_ep=$(sub_endpoint_label); sub_left=$(sub_remaining_label)
+            echo -e "${DIM}│${NC}  ${YELLOW}▲${NC} 临时订阅服务 (PID:${spid}) : ${GREEN}运行中${sub_ep:+ ${sub_ep}} (限时自动关闭${sub_left:+, ${sub_left}})${NC}"
         fi
     fi
     if [ -f "${CONF_DIR}/opened_ports.list" ]; then
@@ -4034,9 +4059,9 @@ cmd_status() {
         if sub_ip_cert_valid; then
             local exp
             exp=$(openssl x509 -in "$(sub_ip_cert_file)" -noout -enddate 2>/dev/null | cut -d= -f2-)
-            echo -e "${DIM}│${NC}  ${CYAN}订阅 HTTPS:${NC} IP 证书有效 (到期 ${exp})"
+            echo -e "${DIM}│${NC}  ${CYAN}订阅 HTTPS:${NC} $(sub_endpoint_label) IP 证书有效 (到期 ${exp})"
         else
-            echo -e "${DIM}│${NC}  ${YELLOW}订阅 HTTPS:${NC} 证书缺失/过期, 将降级明文 HTTP"
+            echo -e "${DIM}│${NC}  ${YELLOW}订阅 HTTPS:${NC} $(sub_endpoint_label) 证书缺失/过期, 将降级明文 HTTP"
         fi
     fi
     local saved_family
@@ -7044,7 +7069,14 @@ EOF
     panel_row "${BRAND}资源${NC}  CPU $(preflight_cpu_cores)核 · 内存 ${mem_used}/${mem_total}MB · 磁盘可用 $((disk_mb / 1024))GB · 运行 $(vps_uptime_label)"
     panel_row "${BRAND}网络${NC}  IPv4 $(mask_ipv4 "$(local_ipv4)") · IPv6 $(mask_ipv6 "$(local_ipv6)") · 出站 ${cur_ob} · 时间$(time_sync_label)"
     panel_row "${BRAND}核心${NC}  sing-box ${sb_ver} (锁定 ${PIN_SINGBOX_VER}) · cloudflared ${cf_ver} (锁定 ${PIN_CLOUDFLARED_VER})"
-    panel_row "${BRAND}服务${NC}  ${sb_st}    隧道 ${argo_st}    订阅 ${sub_st}${warp_line}${saveip_line}"
+    local sub_ep; sub_ep=$(sub_endpoint_label)
+    if [ -n "$sub_ep" ]; then
+        panel_row "${BRAND}服务${NC}  ${sb_st}    隧道 ${argo_st}${warp_line}${saveip_line}"
+        local sub_left; sub_left=$(sub_remaining_label)
+        panel_row "${BRAND}订阅${NC}  ${sub_ep}    ${sub_st}${sub_left:+    ${DIM}${sub_left}${NC}}"
+    else
+        panel_row "${BRAND}服务${NC}  ${sb_st}    隧道 ${argo_st}    订阅 ${sub_st}${warp_line}${saveip_line}"
+    fi
     panel_row "${BRAND}伪装${NC}  SNI ${CYAN}${cur_sni}${NC}    端口 ${DIM}${ports_brief}${NC}"
     panel_row "${DIM}客户端提示 (有限测试): iOS Shadowrocket/Karing · Android Karing · PC Clash Verge Rev${NC}"
     panel_bottom 72

@@ -91,5 +91,18 @@ echo "$PANEL" | grep -q '2001:db8:1:2' && bad "panel hides full ipv6" || ok "pan
 echo "$PANEL" | grep -q 'VPS 与运行状态' && ok "panel header" || bad "panel header"
 echo "$PANEL" | grep -q '锁定' && ok "panel pinned versions" || bad "panel pinned"
 
+echo "[panel subscription endpoint]"
+printf 'SUB_PORT=8443\n' > "$CONF_DIR/ports.env"
+sub_scheme() { echo "https"; }
+eq "$(saved_sub_port)" "8443" "saved sub port read"
+eq "$(sub_endpoint_label)" "https://*:8443" "endpoint label masked host"
+echo $(( $(date +%s) + 720 )) > "$WORK_DIR/nyx-sub.deadline"
+eq "$(sub_remaining_label)" "剩余约 12 分钟" "remaining minutes"
+PANEL=$(NYX_LOCAL_IPV4=203.0.113.9 NYX_LOCAL_IPV6=2001:db8:1:2::1 NYX_TIME_SYNC_OVERRIDE=synced print_status_card 2>/dev/null)
+echo "$PANEL" | grep -q 'https://\*:8443' && ok "panel shows sub https port" || bad "panel shows sub https port"
+echo "$PANEL" | grep -q '剩余约 12 分钟' && ok "panel shows sub remaining" || bad "panel shows sub remaining"
+rm -f "$CONF_DIR/ports.env" "$WORK_DIR/nyx-sub.deadline"
+eq "$(sub_endpoint_label)" "" "no saved port no endpoint"
+
 echo "v107: PASS=$PASS FAIL=$FAIL"
 [ $FAIL -eq 0 ]
