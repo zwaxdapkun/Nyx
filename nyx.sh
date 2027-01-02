@@ -3722,7 +3722,8 @@ setup_naive_domain() {
     nyx_setting_set "NAIVE_CERT_PATH" "$crt"
     audit_log "naive enabled"
     echo -e "  ${GREEN}NaiveProxy 已生效: ${domain} (TCP HTTP/2 over TLS, 随机高位端口与 Reality 共存)。${NC}"
-    echo -e "  ${DIM}客户端边界: Mihomo 内核 >=v1.19.36 / Shadowrocket >=2.2.79; Naive 节点只进独立订阅 clash-naive.yaml, 主订阅 clash.yaml 不含 Naive, 现有客户端订阅不受影响; Surge 不支持 Naive; Clash Verge Rev 当前捆绑内核尚不支持, 需等其升核。UDP 经 UoT 转发。${NC}"
+    echo -e "  ${DIM}启用代价: 必须有自有域名与正式证书, 走随机高位端口 (非 443, 伪装弱一截仍为真 TLS+h2), UDP 经 UoT 转发。${NC}"
+    echo -e "  ${DIM}客户端支持: Shadowrocket >=2.2.79 支持; Mihomo 内核 >=v1.19.36 支持 (独立订阅 clash-naive.yaml); Clash Verge Rev 当前捆绑内核不支持, 导入含 Naive 的订阅会整份校验失败; FlClash 官方版未提 Naive 支持; Surge 不支持。主订阅 clash.yaml 不含 Naive, 现有客户端订阅不受影响。${NC}"
     return 0
 }
 
@@ -5112,9 +5113,9 @@ apply_protocol_selection() {
 warn_modern_protocols() {
     if [ "$P_NAIVE" = "1" ]; then
         echo -e "\n${YELLOW}▲ NaiveProxy 客户端边界提示：${NC}"
-        echo -e "  ${DIM}NaiveProxy 必须有自有域名与正式证书, 走随机高位端口 (443 留给 Reality)。${NC}"
-        echo -e "  ${CYAN}· Mihomo 内核 >=v1.19.36 / Shadowrocket >=2.2.79 可用; UDP 经 UoT 转发${NC}"
-        echo -e "  ${CYAN}· Surge 不支持 Naive; Clash Verge Rev 当前捆绑内核尚不支持, 需等其升核${NC}"
+        echo -e "  ${DIM}启用代价: 必须有自有域名与正式证书, 走随机高位端口 (443 留给 Reality, 非 443 伪装弱一截仍为真 TLS+h2), UDP 经 UoT 转发。${NC}"
+        echo -e "  ${CYAN}· 支持: Shadowrocket >=2.2.79; Mihomo 内核 >=v1.19.36 (用独立订阅 clash-naive.yaml)${NC}"
+        echo -e "  ${CYAN}· 不支持: Clash Verge Rev 当前捆绑内核 (导入含 Naive 的订阅会整份校验失败, 需等其升核); FlClash 官方版未提 Naive 支持; Surge 不支持${NC}"
         echo -e "  ${GREEN}✔ Naive 节点只进独立订阅 clash-naive.yaml, 主订阅 clash.yaml 不含 Naive, 现有客户端订阅零影响。${NC}"
     fi
     if [ $((P_ANYTLS + P_MIERU + P_SUDOKU)) -gt 0 ]; then
@@ -6768,7 +6769,7 @@ ${clash_legacy_url}"
     local naive_block=""
     if [ "${NAIVE_ACTIVE:-0}" = "1" ]; then
         naive_block="  - NaiveProxy : ${NAIVE_RESOLVED_DOMAIN}:${p_naive} (TCP HTTP/2, 非 443 伪装弱一截仍为真 TLS+h2; 请确认云安全组已放行 TCP ${p_naive})
-  - Naive客户端 : Mihomo 内核 >=v1.19.36 / Shadowrocket >=2.2.79; Surge 不支持; Clash Verge Rev 当前捆绑内核尚不支持。Naive 节点在独立订阅 clash-naive.yaml (见下方链接 6), 主订阅 clash.yaml 不含 Naive, 现有客户端零影响; nodes.txt 链接兼容性有限。UDP 经 UoT 转发。
+  - Naive客户端 : 支持 Shadowrocket >=2.2.79、Mihomo 内核 >=v1.19.36 (独立订阅 clash-naive.yaml, 见下方链接 6); 不支持 Clash Verge Rev 当前捆绑内核 (导入含 Naive 的订阅会整份校验失败)、FlClash 官方版 (未提 Naive 支持)、Surge。主订阅 clash.yaml 不含 Naive, 现有客户端零影响; nodes.txt 链接兼容性有限。启用代价: 必须有自有域名与正式证书, 非 443 端口, UDP 经 UoT 转发。
 "
     elif [ "${P_NAIVE:-0}" = "1" ] && [ -n "${NAIVE_SKIP_REASON:-}" ]; then
         naive_block="  - NaiveProxy : 已跳过 (${NAIVE_SKIP_REASON})
